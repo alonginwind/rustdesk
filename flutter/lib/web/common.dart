@@ -1,3 +1,4 @@
+import 'dart:html' as html;
 import 'dart:js' as js;
 // cycle imports, maybe we can improve this
 import 'package:flutter_hbb/consts.dart';
@@ -20,3 +21,7 @@ final isWebOnMacOS_ = _localOs == kPeerPlatformMacOS;
 // No use, for compilation only.
 bool isGdkX11Display_() => false;
 final isHyprland_ = false;
+
+void openUrl(String url) {
+  html.window.open(url, '_blank');
+}
