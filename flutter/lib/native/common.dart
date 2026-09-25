@@ -34,3 +34,5 @@ bool isGdkX11Display_() {
     return false;
   }
 }
+
+void openUrl(String url) {}
