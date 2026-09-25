@@ -593,19 +593,12 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
         connToken: connToken);
   }
 
-  if (isDefaultConn && isDesktop) {
+  if (isDefaultConn && (isDesktop || isWebDesktop)) {
     v.add(
       TTextMenu(
           child: Text(translate('Transfer file')),
           onPressed: () => connectWithToken(isFileTransfer: true)),
     );
-    if (bind.mainGetBuildinOption(key: kOptionHideToolbarViewCamera) != 'Y') {
-      v.add(
-        TTextMenu(
-            child: Text(translate('View camera')),
-            onPressed: () => connectWithToken(isViewCamera: true)),
-      );
-    }
     if (bind.mainGetBuildinOption(key: kOptionHideToolbarTerminal) != 'Y') {
       v.add(
         TTextMenu(
@@ -613,11 +606,20 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
             onPressed: () => connectWithToken(isTerminal: true)),
       );
     }
+  }
+  if (isDefaultConn && isDesktop) {
     if (bind.mainGetBuildinOption(key: kOptionHideToolbarTcpTunneling) != 'Y') {
       v.add(
         TTextMenu(
             child: Text(translate('TCP tunneling')),
             onPressed: () => connectWithToken(isTcpTunneling: true)),
+      );
+    }
+    if (bind.mainGetBuildinOption(key: kOptionHideToolbarViewCamera) != 'Y') {
+      v.add(
+        TTextMenu(
+            child: Text(translate('View camera')),
+            onPressed: () => connectWithToken(isViewCamera: true)),
       );
     }
   }
