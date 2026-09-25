@@ -15,6 +15,8 @@ final isWebOnWindows_ = false;
 final isWebOnLinux_ = false;
 final isWebOnMacOS_ = false;
 
+void openUrl(String url) {}
+
 /// Whether GTK runs on an X server (X11 or XWayland) rather than on Wayland.
 bool isGdkX11Display_() {
   try {
