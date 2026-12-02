@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Virtual HDMI display
+Exec=/bin/bash -c '$HOME/.config/autostart/setup_x11_virtual_display.sh >> /tmp/virtual-hdmi.log 2>&1'
+X-GNOME-Autostart-enabled=true
