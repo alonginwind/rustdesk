@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/animated_rotation_widget.dart';
 import 'package:flutter_hbb/common/widgets/custom_password.dart';
+import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/connection_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
@@ -418,7 +419,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                       translate("Your Desktop"),
                       style: Theme.of(context).textTheme.titleLarge,
                     ),
-                    _buildBindDeviceButton(context),
+                    if (!bind.isDisableAccount())
+                      _buildBindDeviceButton(context),
                   ],
                 ),
             ],
@@ -460,8 +462,6 @@ class _DesktopHomePageState extends State<DesktopHomePage>
 
   /// Show bind device dialog
   Future<void> _showBindDeviceDialog(BuildContext context) async {
-    // Fetch once per button press; rebuilding the form must not refetch.
-    final abNamesFuture = _fetchAddressBookNames();
     final isIncomingOnly = bind.isIncomingOnly();
     // The incoming-only window is sized to the narrow home pane, which makes
     // the form unusable. Widen it temporarily and restore it when closed.
@@ -469,6 +469,20 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       _holdIncomingOnlyWindowSize = true;
       await windowManager.setSize(getIncomingOnlySettingsSize());
     }
+    if (bind.mainGetLocalOption(key: 'access_token').isEmpty) {
+      final loggedIn = await loginDialog();
+      if (loggedIn != true) {
+        if (isIncomingOnly) {
+          _holdIncomingOnlyWindowSize = false;
+          _updateWindowSize();
+          await windowManager.setSize(getIncomingOnlyHomeSize());
+        }
+        return;
+      }
+      gFFI.userModel.refreshCurrentUser();
+    }
+    // Fetch once per button press; rebuilding the form must not refetch.
+    var abNamesFuture = _fetchAddressBookNames();
     final abAliasController = TextEditingController(
       text: bind.mainGetOptionSync(key: 'preset-address-book-alias'),
     );
@@ -490,7 +504,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              FutureBuilder<List<String>>(
+              FutureBuilder<List<String>?>(
                 future: abNamesFuture,
                 builder: (ctx, snapshot) {
                   if (snapshot.connectionState == ConnectionState.waiting) {
@@ -502,7 +516,27 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                   if (snapshot.hasError) {
                     return Text('Error: ${snapshot.error}');
                   }
-                  final abNames = snapshot.data ?? [];
+                  final abNames = snapshot.data;
+                  if (abNames == null) {
+                    // The stored token was rejected by the server; log in again.
+                    return Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text('登录已过期，请重新登录'),
+                        TextButton(
+                          onPressed: () async {
+                            if (await loginDialog() == true) {
+                              gFFI.userModel.refreshCurrentUser();
+                              setState(() {
+                                abNamesFuture = _fetchAddressBookNames();
+                              });
+                            }
+                          },
+                          child: Text(translate('Login')),
+                        ),
+                      ],
+                    );
+                  }
                   return DropdownButtonFormField<String>(
                     value: selectedAbName.isNotEmpty && abNames.contains(selectedAbName)
                         ? selectedAbName
@@ -612,13 +646,26 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     }
   }
 
-  /// Fetch address book names from API
-  Future<List<String>> _fetchAddressBookNames() async {
+  /// Fetch address book names from API. Returns null when the token is rejected.
+  Future<List<String>?> _fetchAddressBookNames() async {
     try {
       final api = '${await bind.mainGetApiServer()}/api/admin/my/address_book_collection/list_shared?page=1&page_size=9999';
-      final resp = await http.get(Uri.parse(api));
+      final resp = await http.get(Uri.parse(api), headers: {
+        'api-token': bind.mainGetLocalOption(key: 'access_token'),
+      });
+      if (resp.statusCode == 401 || resp.statusCode == 403) {
+        await gFFI.userModel.reset(resetOther: true);
+        return null;
+      }
       if (resp.statusCode == 200) {
         final json = jsonDecode(resp.body);
+        // An expired token is reported as a body code with HTTP 200, see
+        // response.Fail in the API.
+        final code = json['code'];
+        if (code == 401 || code == 403) {
+          await gFFI.userModel.reset(resetOther: true);
+          return null;
+        }
         final data = json['data'];
         if (data != null) {
           final list = data['list'] as List?;
