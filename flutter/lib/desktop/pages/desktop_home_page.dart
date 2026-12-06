@@ -496,7 +496,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     String? abError;
     String? aliasError;
 
-    await showDialog(
+    final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setState) => AlertDialog(
@@ -626,7 +626,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                   key: 'preset-device-name',
                   value: deviceNameController.text.trim(),
                 );
-                Navigator.pop(ctx);
+                Navigator.pop(ctx, true);
               },
               child: Text(translate('OK')),
             ),
@@ -643,6 +643,13 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       // restoring the home window size.
       _updateWindowSize();
       await windowManager.setSize(getIncomingOnlyHomeSize());
+    }
+    if (confirmed == true && !isIncomingOnly) {
+      // The binding only writes local presets; the server pushes the matching
+      // strategy on the next heartbeat and the UI reads it at startup. Request
+      // the close the same way the title bar's X does, so the normal close flow
+      // (save position, close sub windows, quit) runs unchanged.
+      await windowManager.close();
     }
   }
 
