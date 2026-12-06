@@ -313,6 +313,9 @@ function showBindDeviceDialogInternal(oldAbName, oldAbAlias, oldDeviceUsername, 
             handler.set_option("preset-device-name", deviceName);
             app.update();
             restoreWindowForBindDevice();
+            // Same close request as the title bar's X, which runs self.closing()
+            // and ends the app.
+            if (!incoming_only) view.close();
         }, msgbox_default_height, box_width
     );
 }
