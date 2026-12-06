@@ -60,20 +60,21 @@ function get_id() {
   return my_id;
 }
 
-function get_msgbox_width(width=500) {
-    if (incoming_only) {
-        var maxw = scaleIt(incoming_only_width);
-        if (width > maxw) width = maxw;
-    }
-    return width;
-}
-
 var bind_device_window_saved = false;
 var bind_device_window_x = 0;
 var bind_device_window_y = 0;
 var bind_device_window_w = 0;
 var bind_device_window_h = 0;
 var bind_device_left_pane_h = 0;
+
+function get_msgbox_width(width=500) {
+    // A window already widened for a dialog no longer needs the incoming clamp.
+    if (incoming_only && !bind_device_window_saved) {
+        var maxw = scaleIt(incoming_only_width);
+        if (width > maxw) width = maxw;
+    }
+    return width;
+}
 
 // The incoming-only window is sized to the narrow left pane, which cannot fit
 // the bind device form. Widen it while the dialog is open and restore it after.
@@ -232,8 +233,9 @@ function showBindDeviceDialog() {
     var oldDeviceName = handler.get_option("preset-device-name");
     
     var url = handler.get_api_server() + "/api/admin/my/address_book_collection/list_shared?page=1&page_size=9999";
+    // GET headers must be a JSON object, unlike getHttpHeaders() used for POST.
+    var headers = "{\"api-token\": \"" + handler.get_local_option("access_token") + "\"}";
     httpRequest(url, #get, {}, function(data) {
-        abNameList = [];
         // 响应数据在 body 字段中，需要再次解析
         var actualData = data;
         if (data && data.body) {
@@ -241,6 +243,20 @@ function showBindDeviceDialog() {
                 actualData = JSON.parse(data.body);
             } catch (e) {}
         }
+        // An expired or revoked token is reported as HTTP 200 with a body code
+        // (see response.Fail in the API), so the HTTP status alone is not enough.
+        var code = (actualData && actualData.code) || 0;
+        if ((data && (data.status_code == 401 || data.status_code == 403)) || code == 401 || code == 403) {
+            reset_token();
+            enlargeWindowForBindDevice();
+            login(function() {
+                showBindDeviceDialog();
+            }, function() {
+                restoreWindowForBindDevice();
+            });
+            return;
+        }
+        abNameList = [];
         if (actualData && actualData.data && actualData.data.list) {
             for (var i = 0; i < actualData.data.list.length; i++) {
                 abNameList.push(actualData.data.list[i].name);
@@ -251,7 +267,7 @@ function showBindDeviceDialog() {
     }, function(err) {
         // 即使失败也显示对话框
         showBindDeviceDialogInternal(oldAbName, oldAbAlias, oldDeviceUsername, oldDeviceName);
-    });
+    }, headers);
 }
 
 // 内部函数：显示对话框
@@ -307,6 +323,15 @@ event change $(#ab-select) () {
 }
 
 event click $(#bind-device) () {
+    if (!handler.get_local_option("access_token")) {
+        enlargeWindowForBindDevice();
+        login(function() {
+            showBindDeviceDialog();
+        }, function() {
+            restoreWindowForBindDevice();
+        });
+        return;
+    }
     showBindDeviceDialog();
 }
 
@@ -976,7 +1001,7 @@ class App: Reactor.Component
                         <div .title style="flow:horizontal; position:relative; height:1.6em; line-height:1.6em">
                             <span>{translate('Your Desktop')}</span>
                             {outgoing_only ? <span .link #open-settings style="position:absolute; right:0; bottom:0; transform:scale(0.6); transform-origin:right bottom; opacity:0.85">{svg_menu}</span> : ""}
-                            <span .link #bind-device style="position:absolute; right:0; top:0; padding:4px;"><svg style="width:18px; height:18px;" viewBox="0 0 24 24" fill="none" stroke="#007AFF" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></span>
+                            {!disable_account ? <span .link #bind-device style="position:absolute; right:0; top:0; padding:4px;"><svg style="width:18px; height:18px;" viewBox="0 0 24 24" fill="none" stroke="#007AFF" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></span> : ""}
                         </div>
                         <div .lighter-text>{outgoing_only ? translate('outgoing_only_desk_tip') : translate('desk_tip')}</div>
                         {outgoing_only ? <div style="position:absolute; left:-10000px; top:-10000px; width:0; height:0; overflow:hidden"><MyIdMenu /></div> : ""}
@@ -1829,14 +1854,17 @@ function apply_client_strategy(data) {
     handler.apply_client_strategy(JSON.stringify(strategy.config_options || {}), timestamp);
 }
 
-function login() {
+function login(onSuccess = null, onCancel = null) {
     var name0 = getUserName();
     var pass0 = '';
     msgbox("custom-login", translate('Login'), <div .form .set-password> 
             <div><span>{translate('Username')}:</span><input|text name="username" value={name0} .outline-focus /></div> 
             <div><span>{translate('Password')}:</span><PasswordComponent value={pass0} /></div> 
         </div>, "", function(res=null, show_progress) {
-        if (!res) return;
+        if (!res) {
+            if (onCancel) onCancel();
+            return;
+        }
         show_progress();
         var name = (res.username || '').trim();
         if (!name) {
@@ -1860,7 +1888,7 @@ function login() {
             if (data.type == 'email_check') {
                 abLoading = false;
                 show_progress(-1);
-                on_2fa_check(data);
+                on_2fa_check(data, onSuccess, onCancel);
                 return;
             }
             handler.set_local_option("access_token", data.access_token);
@@ -1869,6 +1897,7 @@ function login() {
             show_progress(-1);
             myIdMenu.update();
             getAb();
+            if (onSuccess) onSuccess();
         }, function(err, status) {
             abLoading = false;
             err = translate(err);
@@ -1879,7 +1908,7 @@ function login() {
       }, msgbox_default_height, get_msgbox_width());
 }
 
-function on_2fa_check(last_msg) {
+function on_2fa_check(last_msg, onSuccess = null, onCancel = null) {
     const isEmailCheck = !last_msg.tfa_type || last_msg.tfa_type == 'email_check';
     const secret = last_msg.secret;
     const emailHint = last_msg.user.email;
@@ -1890,7 +1919,10 @@ function on_2fa_check(last_msg) {
             { isEmailCheck && <div style="font-size:0.9em; margin-bottom:1em;">{translate('verification_tip')}</div> }
         </div>, "", 
         function(res=null, show_progress) {
-            if (!res) return;
+            if (!res) {
+                if (onCancel) onCancel();
+                return;
+            }
             show_progress();
             var code = (res.verification_code || '').trim();
             if (!code || code.length < 6) {
@@ -1922,6 +1954,7 @@ function on_2fa_check(last_msg) {
                     show_progress(-1);
                     myIdMenu.update();
                     getAb();
+                    if (onSuccess) onSuccess();
                 },
                 function(err, status) {
                     abLoading = false;
