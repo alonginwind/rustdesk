@@ -136,7 +136,11 @@ class _PeerCardState extends State<_PeerCard>
 
   String _buildPeerTooltipMessage(Peer peer, String name) {
     final aliasOrId = peer.alias.isEmpty ? formatID(peer.id) : peer.alias;
-    final parts = [aliasOrId, if (name.isNotEmpty) name];
+    final parts = [
+      aliasOrId,
+      if (peer.alias.isNotEmpty) formatID(peer.id),
+      if (name.isNotEmpty) name
+    ];
     var msg = parts.join('\n');
     if (peer.tags.isNotEmpty) {
       msg += '\n${translate('Tags')}: ${peer.tags.join(', ')}';
