@@ -460,6 +460,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
 
   /// Show bind device dialog
   Future<void> _showBindDeviceDialog(BuildContext context) async {
+    // Fetch once per button press; rebuilding the form must not refetch.
+    final abNamesFuture = _fetchAddressBookNames();
     final isIncomingOnly = bind.isIncomingOnly();
     // The incoming-only window is sized to the narrow home pane, which makes
     // the form unusable. Widen it temporarily and restore it when closed.
@@ -489,7 +491,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
             mainAxisSize: MainAxisSize.min,
             children: [
               FutureBuilder<List<String>>(
-                future: _fetchAddressBookNames(),
+                future: abNamesFuture,
                 builder: (ctx, snapshot) {
                   if (snapshot.connectionState == ConnectionState.waiting) {
                     return SizedBox(
