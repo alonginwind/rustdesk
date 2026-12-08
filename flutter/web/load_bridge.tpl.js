@@ -4300,6 +4300,44 @@ window.reloadShortcuts = function(configJson) {
   catch(e) { console.warn('[WebBridge] reloadShortcuts parse error:', e); }
 };
 
+// The toolbar's Fullscreen button round-trips through setByName/getByName('fullscreen') the same
+// way the native window API does, so the page fullscreen and the Flutter-side state stay in
+// agreement. Esc leaves fullscreen without going through setByName, hence the change listener
+// reporting the new state back to Dart.
+function webFullscreenElement() {
+  return document.fullscreenElement || document.webkitFullscreenElement || null;
+}
+
+function webSetFullscreen(on) {
+  try {
+    if (on === !!webFullscreenElement()) return;
+    const fn = on
+      ? (document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen)
+      : (document.exitFullscreen || document.webkitExitFullscreen);
+    if (typeof fn !== 'function') {
+      console.warn('[WebBridge] fullscreen API unavailable');
+      return;
+    }
+    const ret = fn.call(on ? document.documentElement : document);
+    // The request is rejected when the browser no longer sees a user activation.
+    if (ret && typeof ret.catch === 'function') {
+      ret.catch(e => console.warn('[WebBridge] fullscreen toggle rejected:', e));
+    }
+  } catch(e) {
+    console.warn('[WebBridge] fullscreen toggle failed:', e);
+  }
+}
+
+function notifyWebFullscreen() {
+  const on = !!webFullscreenElement();
+  setTimeout(() => {
+    if (typeof window.onFullscreenChanged === 'function') window.onFullscreenChanged(on);
+  }, 0);
+}
+
+document.addEventListener('fullscreenchange', notifyWebFullscreen);
+document.addEventListener('webkitfullscreenchange', notifyWebFullscreen);
+
 window.init = async function() {
   configInit();
   setTimeout(() => {
@@ -4317,6 +4355,7 @@ window.getByName = function(name, arg) {
       case 'app-name': return APP_NAME;
       case 'build_date': return BUILD_DATE;
       case 'local_os': return detectOs();
+      case 'fullscreen': return webFullscreenElement() ? 'Y' : 'N';
       case 'my_id': return localStorage.getItem('id') || '';
       case 'my_name': return getWebDisplayName();
       case 'uuid': return localStorage.getItem('uuid') || '';
@@ -5139,6 +5178,9 @@ window.setByName = function(name, value) {
         } catch(e) {}
         return '';
       }
+      case 'fullscreen':
+        webSetFullscreen(value === 'Y');
+        return '';
       case 'option:toggle': {
         const key = `option:toggle:${value}`;
         const cur = localStorage.getItem(key);
