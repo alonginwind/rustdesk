@@ -1082,6 +1082,7 @@ let sessionState = {
   hashChallenge: '',
   loginPassword: '',
   keepAliveTimer: null,
+  qualityStatsTimer: null,
   displayWidth: 0,
   displayHeight: 0,
   loggedIn: false,
@@ -1908,6 +1909,7 @@ function closeSession() {
   clearSessionTimeout('relayTimeout');
   clearSessionTimeout('rzRegTimeout');
   clearSessionInterval('keepAliveTimer');
+  clearSessionInterval('qualityStatsTimer');
   closeSessionSocket('rzRegWs');
   closeSessionSocket('rzWs');
   closeSessionSocket('relayWs');
@@ -1930,6 +1932,7 @@ function closeSession() {
   window._uploadJobs = {};
   window._cancelledJobs = new Set();
   resetWebVideoDecoders();
+  resetWebQualityStats();
   // Trigger reload of recent peers when session closes
   setTimeout(() => {
     const evt = { name: 'load_recent_peers', peers: JSON.stringify(readRecentPeers()) };
@@ -2474,6 +2477,9 @@ function startRelayKeepAlive() {
 // which uses DTLS encryption instead of secretbox).
 function handleRelayMessage(data, alreadyDecrypted) {
   try {
+    // Native counts the bytes it receives on the peer stream; count the same here, before the
+    // secretbox layer strips its overhead.
+    noteWebQualityBytes(data.length);
     if (sessionState.secured && !alreadyDecrypted) {
       const plain = decryptFrame(data);
       if (!plain) {
@@ -2522,6 +2528,8 @@ function handleRelayMessage(data, alreadyDecrypted) {
       // the server; answering one that a client sent would bounce between the two forever.
       const td = parseRendezvousFields(msg[MSG_MSG.TEST_DELAY]);
       if (!td[2]) {
+        // last_delay (3) and target_bitrate (4) are the peer's figures for the quality monitor.
+        noteWebQualityDelay(td[3], td[4]);
         try { relaySend(data); } catch(e) {}
       }
     } else if (msg[MSG_MSG.CURSOR_DATA]) {
@@ -3881,6 +3889,7 @@ function initVideoDecoder(codec, display) {
     output: frame => {
       // Closed/replaced decoder callbacks must not paint a later session.
       if (webVideoDecoders.get(display) !== state) { frame.close(); return; }
+      noteWebQualityFrame(display);
       try {
         if (typeof window.onVideoFrame === 'function') window.onVideoFrame(display, frame);
         else { try { videoFrameToRgba(frame, display); } finally { frame.close(); } }
@@ -3915,10 +3924,11 @@ function handleVideoFrame(bytes) {
   const vf = parseRendezvousFields(bytes), display = vf[VF_CODEC.DISPLAY] || 0;
   // Current Flutter renderer handles one selected monitor. Ignore queued old-monitor frames.
   if (sessionState.webSelectedDisplay !== undefined && display !== sessionState.webSelectedDisplay) return;
+  webQualityStats.displays.add(display);
   let codec, container;
   for (const [field, name] of [[VF_CODEC.VP9,'vp9'],[VF_CODEC.VP8,'vp8'],
     [VF_CODEC.H264,'h264'],[VF_CODEC.H265,'h265'],[VF_CODEC.AV1,'av1']]) {
-    if (vf[field]) { codec = CODEC_STRINGS[name]; container = vf[field]; break; }
+    if (vf[field]) { codec = CODEC_STRINGS[name]; container = vf[field]; noteWebQualityCodec(name); break; }
   }
   if (!container) {
     if (vf[VF_CODEC.RGB] || vf[VF_CODEC.YUV]) handleRawVideo(vf, display);
@@ -3955,6 +3965,88 @@ function handleRawVideo(vf, display) {
   // RGB/YUV raw frames: plane data is appended after protobuf in vfBytes.
   // Not implemented; the bridge reports no alternative codecs, so the peer only sends VP9.
   dbg('[WebBridge] Raw video frame (RGB/YUV), display:', display);
+}
+
+// --- Quality monitor (update_quality_status) ---
+// The native io_loop reports speed and fps once a second, and passes the peer's TestDelay figures
+// through; the Flutter quality monitor panel is driven entirely by that event. Web measures what
+// the relay/data channel hands over and what its decoders actually put out, so a static screen
+// reads 0 fps the way it does natively.
+const webQualityStats = {
+  bytes: 0,
+  frames: new Map(),
+  displays: new Set(),
+  delay: '',
+  targetBitrate: '',
+  codec: '',
+  lastTick: 0,
+};
+
+// Codec names are the ones CodecFormat::to_string (libs/scrap/src/common/mod.rs) produces; the
+// true-color toggle compares against 'VP9'/'AV1' and the panel displays the string as-is.
+const WEB_QUALITY_CODEC_NAMES = {vp8:'VP8', vp9:'VP9', av1:'AV1', h264:'H264', h265:'H265'};
+
+function resetWebQualityStats() {
+  webQualityStats.bytes = 0;
+  webQualityStats.frames.clear();
+  webQualityStats.displays.clear();
+  webQualityStats.delay = '';
+  webQualityStats.targetBitrate = '';
+  webQualityStats.codec = '';
+  webQualityStats.lastTick = 0;
+}
+
+function noteWebQualityBytes(count) {
+  if (!count) return;
+  webQualityStats.bytes += count;
+  // The session is live: start the once-a-second report on the first byte of it.
+  if (!sessionState.qualityStatsTimer && !sessionState.closed) {
+    webQualityStats.lastTick = performance.now();
+    sessionState.qualityStatsTimer = setInterval(fireWebQualityStatus, 1000);
+  }
+}
+
+function noteWebQualityFrame(display) {
+  webQualityStats.frames.set(display, (webQualityStats.frames.get(display) || 0) + 1);
+}
+
+// Only a peer that has a figure to report sends one; a 0 would mean "unset" in the proto, so it
+// is treated as no news and the previous value is what the panel keeps showing.
+function noteWebQualityDelay(delay, targetBitrate) {
+  if (typeof delay === 'number' && delay > 0) webQualityStats.delay = String(delay);
+  if (typeof targetBitrate === 'number' && targetBitrate > 0) {
+    webQualityStats.targetBitrate = String(targetBitrate);
+  }
+}
+
+function noteWebQualityCodec(codec) {
+  const name = WEB_QUALITY_CODEC_NAMES[codec];
+  if (name) webQualityStats.codec = name;
+}
+
+function fireWebQualityStatus() {
+  if (sessionState.closed) return;
+  const now = performance.now();
+  const elapsed = now - webQualityStats.lastTick;
+  if (elapsed <= 0) return;
+  webQualityStats.lastTick = now;
+  const bytesPerSecond = webQualityStats.bytes * 1000 / elapsed;
+  webQualityStats.bytes = 0;
+  // Native sends a figure for every display it decodes, so a display that produced no frame in
+  // this interval reports 0 instead of leaving the panel on its last value.
+  const fps = {};
+  for (const display of webQualityStats.displays) {
+    fps[display] = Math.round((webQualityStats.frames.get(display) || 0) * 1000 / elapsed);
+  }
+  webQualityStats.frames.clear();
+  fireSessionEvent('update_quality_status', JSON.stringify({
+    // Same shape as native: {:.2}kB/s over the bytes received in the interval.
+    speed: (bytesPerSecond / 1024).toFixed(2) + 'kB/s',
+    fps: JSON.stringify(fps),
+    delay: webQualityStats.delay,
+    target_bitrate: webQualityStats.targetBitrate,
+    codec_format: webQualityStats.codec,
+  }));
 }
 
 // --- Misc Message Handler ---
