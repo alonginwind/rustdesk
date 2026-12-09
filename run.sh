@@ -59,8 +59,11 @@ elif [ "$1" == "aarch64" ]; then
     cargo build --locked --lib --features hwcodec,flutter,unix-file-copy-paste --release --target=aarch64-unknown-linux-gnu
 elif [ "$1" == "web" ]; then
     rm -rf flutter/build/web/*
+    # web_bridge is excluded from the workspace, so wasm-pack would otherwise create
+    # libs/web_bridge/target; keep its artifacts under the root target dir.
+    web_bridge_target="$PWD/target/web_bridge"
     pushd libs/web_bridge
-    wasm-pack build --release --target web --out-dir ../../flutter/web/pkg
+    CARGO_TARGET_DIR="$web_bridge_target" wasm-pack build --release --target web --out-dir ../../flutter/web/pkg
     popd
     python3 ./extract_translations.py
     pushd flutter
