@@ -1,4 +1,23 @@
 #!/bin/bash
+# A build step is skipped when its sources are byte-identical to the last successful run,
+# the way a simple hash stamp does it: cargo and flutter key their own caches on mtime, so
+# switching branches (which rewrites every file) otherwise rebuilds everything even when
+# nothing actually changed.
+
+source_md5() {
+    # Sorted, so the digest does not depend on directory-entry order; pruned, so generated
+    # trees (target/, build/, .dart_tool/, flutter's ephemeral/) stay out of it.
+    find "$@" \( -name target -o -name build -o -name .dart_tool -o -name ephemeral \
+        -o -name .git \) -prune -o -type f -print0 2>/dev/null |
+        sort -z | xargs -0 -r md5sum | md5sum | cut -d' ' -f1
+}
+
+# unchanged <stamp> <hash> [output]: the step can be skipped when its inputs still hash to the
+# recorded value and its output, when it has one, is still there (not after cargo/flutter clean).
+unchanged() {
+    { [ -z "$3" ] || [ -e "$3" ]; } && [ "$(cat "$1" 2>/dev/null)" == "$2" ]
+}
+
 if [ "$1" == "android" ]; then
     flutter/ndk_arm64.sh
     cp target/aarch64-linux-android/release/liblibrustdesk.so flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
@@ -9,17 +28,48 @@ elif [ "$1" == "linux" ]; then
     # so CQP-only drivers (e.g. Gen9.x iHD) can use h264_vaapi. Idempotent; the
     # retry only triggers when the driver rejects bitrate rate control.
     patch_file="$PWD/.github/patches/hwcodec_vaapi_cqp.diff"
-    cargo fetch --locked || exit 1
-    for d in "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/hwcodec-*/*/; do
-        if [ -f "$d/cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp" ] && \
-           git -C "$d" rev-parse -q --verify HEAD 2>/dev/null | grep -q '^ec38ebaf2454269d4c5668a57e3813c6e5541be7$' && \
-           ! grep -q 'cqp_retry_' "$d/cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp" 2>/dev/null; then
-            git -C "$d" apply "$patch_file" || exit 1
-            echo "patched hwcodec for VAAPI CQP-only drivers"
-        fi
-    done
-    cargo build --locked --lib --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake --release
-    python3 ./build.py --flutter --skip-cargo
+    # Only the patch itself is gated: applying it is idempotent per checkout (marker grep) and
+    # the fetch below materialises a checkout that is missing.
+    patch_hash="$(md5sum "$patch_file" | cut -d' ' -f1)"
+    if unchanged target/release/.hwcodec_patch "$patch_hash"; then
+        echo -e "\033[32mhwcodec patch unchanged, skipping\033[0m"
+    else
+        rm -rf target/release/build/hwcodec-*
+        rm -rf target/release/deps/*hwcodec*
+        # A git dependency is only checked out by a fetch; patching anything before that finds
+        # no checkout at all and skips silently.
+        cargo fetch --locked || exit 1
+        for d in "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/hwcodec-*/*/; do
+            if [ -f "$d/cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp" ] && \
+               git -C "$d" rev-parse -q --verify HEAD 2>/dev/null | grep -q '^ec38ebaf2454269d4c5668a57e3813c6e5541be7$' && \
+               ! grep -q 'cqp_retry_' "$d/cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp" 2>/dev/null; then
+                git -C "$d" apply "$patch_file" || exit 1
+                echo "patched hwcodec for VAAPI CQP-only drivers"
+            fi
+        done
+        echo "$patch_hash" > target/release/.hwcodec_patch
+    fi
+    # The toolchain and the feature list change the output just as a source edit does.
+    rust_features=hwcodec,flutter,unix-file-copy-paste,drm,drm-wake
+    # The patch rewrites hwcodec's C++ source, so it is a build input like any other.
+    rust_hash="$(rustc -vV | sed -n 's/^release: //p') $rust_features $(source_md5 Cargo.toml Cargo.lock build.rs .cargo src libs "$patch_file")"
+    if unchanged target/release/.rust_hash "$rust_hash" target/release/liblibrustdesk.so; then
+        echo -e "\033[32mrust unchanged, skipping cargo build\033[0m"
+    else
+        cargo build --locked --lib --features "$rust_features" --release &&
+            echo "$rust_hash" > target/release/.rust_hash
+    fi
+    # The bundle carries a copy of librustdesk.so, so compare the two rather than the rust
+    # sources: a rust rebuild that changes nothing in the library must not rerun flutter.
+    bundle=flutter/build/linux/x64/release/bundle
+    flutter_hash="$(source_md5 flutter/lib flutter/pubspec.yaml flutter/pubspec.lock flutter/linux flutter/assets)"
+    if unchanged target/release/.flutter_hash "$flutter_hash" "$bundle/lib/librustdesk.so" &&
+        cmp -s target/release/liblibrustdesk.so "$bundle/lib/librustdesk.so"; then
+        echo -e "\033[32mno source change since the last build, skipping flutter build and packaging\033[0m"
+    else
+        python3 ./build.py --flutter --skip-cargo &&
+            echo "$flutter_hash" > target/release/.flutter_hash
+    fi
 elif [ "$1" == "windows" ]; then
     if [ ! -f "target/libsodium/build/lib/libsodium.a" ]; then
         ./patch-deps.sh --clean
