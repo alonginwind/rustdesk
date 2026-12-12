@@ -106,6 +106,9 @@ class _PeersViewState extends State<_PeersView>
   bool _isActive = true;
 
   final _scrollController = ScrollController();
+  // An empty address book emits no peers reload, so watch the search text to
+  // let it switch into and out of the global-search branch below.
+  StreamSubscription<String>? _abSearchTextSub;
 
   _PeersViewState() {
     _startCheckOnlines();
@@ -115,11 +118,21 @@ class _PeersViewState extends State<_PeersView>
   void initState() {
     windowManager.addListener(this);
     WidgetsBinding.instance.addObserver(this);
+    if (widget.peerTabIndex == PeerTabIndex.ab) {
+      _abSearchTextSub = peerSearchText.listen((_) {
+        // A non-empty book already rebuilds through `ObxValue` in
+        // `_buildPeersView()`, so only the empty one needs a rebuild here.
+        if (mounted && widget.peers.peers.isEmpty) {
+          setState(() {});
+        }
+      });
+    }
     super.initState();
   }
 
   @override
   void dispose() {
+    _abSearchTextSub?.cancel();
     windowManager.removeListener(this);
     WidgetsBinding.instance.removeObserver(this);
     _exit = true;
@@ -185,7 +198,11 @@ class _PeersViewState extends State<_PeersView>
     return ChangeNotifierProvider<Peers>.value(
       value: widget.peers,
       child: Consumer<Peers>(builder: (context, peers, child) {
-        if (peers.peers.isEmpty) {
+        // The global search covers every address book, so an empty current
+        // book still has to render the peers view while searching.
+        final isGlobalSearch = widget.peerTabIndex == PeerTabIndex.ab &&
+            peerSearchText.value.trim().isNotEmpty;
+        if (peers.peers.isEmpty && !isGlobalSearch) {
           gFFI.peerTabModel.setCurrentTabCachedPeers([]);
           return Center(
             child: Column(
