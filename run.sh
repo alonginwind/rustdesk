@@ -24,6 +24,16 @@ if [ "$1" == "android" ]; then
     cd flutter
     flutter build apk --release --target-platform android-arm64 --split-per-abi  --obfuscate --split-debug-info ./split-debug-info
 elif [ "$1" == "linux" ]; then
+    # build.py refuses to reuse a libdrmtap checkout at an old pin: it deletes it and aborts,
+    # so drop the stale tree here and let the same run re-fetch.
+    drmtap_sha="${DRMTAP_SHA:-$(grep -oP "^LIBDRMTAP_SHA_PINNED = '\K[0-9a-f]{40}" build.py)}"
+    if [ -d third_party/libdrmtap/.git ] &&
+        [ "$(git -C third_party/libdrmtap rev-parse HEAD 2>/dev/null)" != "$drmtap_sha" ]; then
+        rm -rf third_party/libdrmtap
+        # The pin lives only in build.py, so no hash below covers it: drop the packaging stamp to
+        # make this run reach build.py, which is what re-fetches the source and rebuilds the .so.
+        rm -f target/release/.flutter_hash
+    fi
     # Apply the VAAPI CQP fallback to the hwcodec checkout pinned by Cargo.lock,
     # so CQP-only drivers (e.g. Gen9.x iHD) can use h264_vaapi. Idempotent; the
     # retry only triggers when the driver rejects bitrate rate control.
