@@ -448,26 +448,32 @@ class AbModel {
     return errMsg;
   }
 
-  Future<bool> changeTagForPeers(List<String> ids, List<dynamic> tags) async {
-    bool ret = await current.changeTagForPeers(ids, tags);
-    await pullNonLegacyAfterChange();
-    currentAbPeers.refresh();
+  Future<bool> changeTagForPeers(List<String> ids, List<dynamic> tags,
+      {String? abName}) async {
+    final ab = abOf(abName);
+    bool ret = await ab.changeTagForPeers(ids, tags);
+    await pullNonLegacyAfterChange(name: abName);
+    ab.peers.refresh();
     _saveCache();
     return ret;
   }
 
-  Future<bool> changeAlias({required String id, required String alias}) async {
-    bool res = await current.changeAlias(id: id, alias: alias);
-    await pullNonLegacyAfterChange();
-    currentAbPeers.refresh();
+  Future<bool> changeAlias(
+      {required String id, required String alias, String? abName}) async {
+    final ab = abOf(abName);
+    bool res = await ab.changeAlias(id: id, alias: alias);
+    await pullNonLegacyAfterChange(name: abName);
+    ab.peers.refresh();
     _saveCache();
     return res;
   }
 
-  Future<bool> changeNote({required String id, required String note}) async {
-    bool res = await current.changeNote(id: id, note: note);
-    await pullNonLegacyAfterChange();
-    currentAbPeers.refresh();
+  Future<bool> changeNote(
+      {required String id, required String note, String? abName}) async {
+    final ab = abOf(abName);
+    bool res = await ab.changeNote(id: id, note: note);
+    await pullNonLegacyAfterChange(name: abName);
+    ab.peers.refresh();
     // no need to save cache
     return res;
   }
@@ -497,13 +503,14 @@ class AbModel {
     return ret;
   }
 
-  Future<bool> deletePeers(List<String> ids) async {
-    final ret = await current.deletePeers(ids);
-    await pullNonLegacyAfterChange();
-    currentAbPeers.refresh();
+  Future<bool> deletePeers(List<String> ids, {String? abName}) async {
+    final ab = abOf(abName);
+    final ret = await ab.deletePeers(ids);
+    await pullNonLegacyAfterChange(name: abName);
+    ab.peers.refresh();
     _refreshTab();
     _saveCache();
-    if (legacyMode.value && current.isPersonal()) {
+    if (legacyMode.value && ab.isPersonal()) {
       // non-legacy mode not add peers automatically
       Future.delayed(Duration(seconds: 2), () async {
         if (!shouldSyncAb()) return;
@@ -733,8 +740,36 @@ class AbModel {
 // #endregion
 
 // #region tools
-  Peer? find(String id) {
-    return currentAbPeers.firstWhereOrNull((e) => e.id == id);
+  /// The book a peer is read from and written to: `name` when it came from
+  /// another address book than the one being browsed, otherwise `current`.
+  BaseAb abOf(String? name) =>
+      name == null ? current : (addressbooks[name] ?? _dummyAb);
+
+  /// The address book a peer card has to act on.
+  ///
+  /// A global search concatenates every book and keeps the first copy of an id,
+  /// so the row on screen can belong to a book other than `current`, and its
+  /// actions must land where the data shown comes from. Outside a search the
+  /// list is `current`'s, so nothing is redirected and null is returned.
+  ///
+  /// The browsed book is asked first because `searchResultPeers` is only reset by
+  /// a search that ends with an empty box: a search superseded while it is still
+  /// running leaves its ids behind, and a row the browsed book holds must not be
+  /// redirected by that.
+  String? peerAbName(String id) {
+    if (idContainByCurrent(id) || !searchResultPeers.any((p) => p.id == id)) {
+      return null;
+    }
+    for (final entry in addressbooks.entries) {
+      if (entry.value.peers.any((e) => e.id == id)) {
+        return entry.key;
+      }
+    }
+    return null;
+  }
+
+  Peer? find(String id, {String? abName}) {
+    return abOf(abName).peers.firstWhereOrNull((e) => e.id == id);
   }
 
   bool idContainByCurrent(String id) {
@@ -745,8 +780,8 @@ class AbModel {
     selectedTags.clear();
   }
 
-  List<dynamic> getPeerTags(String id) {
-    final it = currentAbPeers.where((p0) => p0.id == id);
+  List<dynamic> getPeerTags(String id, {String? abName}) {
+    final it = abOf(abName).peers.where((p0) => p0.id == id);
     if (it.isEmpty) {
       return [];
     } else {
@@ -754,8 +789,8 @@ class AbModel {
     }
   }
 
-  String getPeerNote(String id) {
-    final it = currentAbPeers.where((p0) => p0.id == id);
+  String getPeerNote(String id, {String? abName}) {
+    final it = abOf(abName).peers.where((p0) => p0.id == id);
     if (it.isEmpty) {
       return '';
     } else {
@@ -933,11 +968,12 @@ class AbModel {
     _peerIdUpdateListeners.remove(key);
   }
 
-  String? getdefaultSharedPassword() {
-    if (current.isPersonal()) {
+  String? getdefaultSharedPassword({String? abName}) {
+    final ab = abOf(abName);
+    if (ab.isPersonal()) {
       return null;
     }
-    final profile = current.sharedProfile();
+    final profile = ab.sharedProfile();
     if (profile == null) {
       return null;
     }

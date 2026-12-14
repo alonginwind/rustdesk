@@ -554,6 +554,11 @@ abstract class BasePeerCard extends StatelessWidget {
       {required this.peer, required this.tab, this.menuPadding, Key? key})
       : super(key: key);
 
+  /// The address book the peer has to be read from and written to when the list
+  /// mixes peers of several books. Null means the book being browsed.
+  @protected
+  String? get peerOwnerAbName => null;
+
   @override
   Widget build(BuildContext context) {
     return _PeerCard(
@@ -890,7 +895,8 @@ abstract class BasePeerCard extends StatelessWidget {
             onSubmit: (String newName) async {
               if (newName != oldName) {
                 if (tab == PeerTabIndex.ab) {
-                  await gFFI.abModel.changeAlias(id: id, alias: newName);
+                  await gFFI.abModel.changeAlias(
+                      id: id, alias: newName, abName: peerOwnerAbName);
                   await bind.mainSetPeerAlias(id: id, alias: newName);
                 } else {
                   await bind.mainSetPeerAlias(id: id, alias: newName);
@@ -943,7 +949,7 @@ abstract class BasePeerCard extends StatelessWidget {
               bind.mainLoadLanPeers();
               break;
             case PeerTabIndex.ab:
-              await gFFI.abModel.deletePeers([id]);
+              await gFFI.abModel.deletePeers([id], abName: peerOwnerAbName);
               break;
             case PeerTabIndex.group:
               break;
@@ -1063,7 +1069,7 @@ abstract class BasePeerCard extends StatelessWidget {
       ),
       proc: () {
         () async {
-          addPeersToAbDialog([Peer.copy(peer)]);
+          addPeersToAbDialog([Peer.copy(peer)], excludeAbName: peerOwnerAbName);
         }();
       },
       padding: menuPadding,
@@ -1229,38 +1235,53 @@ class AddressBookPeerCard extends BasePeerCard {
             menuPadding: menuPadding,
             key: key);
 
+  /// Resolved once per card: the lookup walks every book on each read, and the
+  /// entries and the actions they trigger have to name the same book even if a
+  /// pull lands while the menu is open.
+  late final String? _ownerAbName = gFFI.abModel.peerAbName(peer.id);
+
+  @override
+  String? get peerOwnerAbName => _ownerAbName;
+
   @override
   Future<List<MenuEntryBase<String>>> _buildMenuItems(
       BuildContext context) async {
+    final ownerAbName = peerOwnerAbName;
+    final ownerAb = gFFI.abModel.abOf(ownerAbName);
     final menuItems = await _buildConnectionMenuItems(context);
     menuItems.add(MenuEntryDivider());
     if (isWindows) {
       menuItems.add(_createShortCutAction(peer.id));
     }
-    if (gFFI.abModel.current.canWrite()) {
+    if (ownerAb.canWrite()) {
       if (isMobile || isDesktop || isWebDesktop) {
         menuItems.add(_renameAction(peer.id));
       }
-      if (gFFI.abModel.current.isPersonal() && peer.hash.isNotEmpty) {
+      if (ownerAb.isPersonal() && peer.hash.isNotEmpty) {
         menuItems.add(_unrememberPasswordAction(peer.id));
       }
-      if (!gFFI.abModel.current.isPersonal()) {
+      if (!ownerAb.isPersonal()) {
         menuItems.add(_changeSharedAbPassword());
       }
-      if (gFFI.abModel.currentAbTags.isNotEmpty) {
+      if (ownerAb.tags.isNotEmpty) {
         menuItems.add(_editTagAction(peer.id));
       }
       menuItems.add(_editNoteAction(peer.id));
     }
     final addressbooks = gFFI.abModel.addressBooksCanWrite();
     if (gFFI.peerTabModel.currentTab == PeerTabIndex.ab.index) {
-      addressbooks.remove(gFFI.abModel.currentName.value);
+      // Drop only the books that already hold the peer: a cross-book search row
+      // is not in the book being browsed, and adding it there is the point.
+      addressbooks.remove(ownerAbName);
+      if (gFFI.abModel.idContainByCurrent(peer.id)) {
+        addressbooks.remove(gFFI.abModel.currentName.value);
+      }
     }
     if (addressbooks.isNotEmpty) {
       menuItems.add(_addToAb(peer));
     }
     menuItems.add(_existIn());
-    if (gFFI.abModel.current.canWrite()) {
+    if (ownerAb.canWrite()) {
       menuItems.add(MenuEntryDivider());
       menuItems.add(_sharePeer(peer));
       menuItems.add(_removeAction(peer.id));
@@ -1282,9 +1303,11 @@ class AddressBookPeerCard extends BasePeerCard {
         style: style,
       ),
       proc: () {
-        editAbTagDialog(gFFI.abModel.getPeerTags(id), (selectedTag) async {
-          await gFFI.abModel.changeTagForPeers([id], selectedTag);
-        });
+        editAbTagDialog(gFFI.abModel.getPeerTags(id, abName: peerOwnerAbName),
+            (selectedTag) async {
+          await gFFI.abModel
+              .changeTagForPeers([id], selectedTag, abName: peerOwnerAbName);
+        }, abName: peerOwnerAbName);
       },
       padding: super.menuPadding,
       dismissOnClicked: true,
@@ -1299,7 +1322,7 @@ class AddressBookPeerCard extends BasePeerCard {
         style: style,
       ),
       proc: () {
-        editAbPeerNoteDialog(id);
+        editAbPeerNoteDialog(id, abName: peerOwnerAbName);
       },
       padding: super.menuPadding,
       dismissOnClicked: true,
@@ -1309,7 +1332,7 @@ class AddressBookPeerCard extends BasePeerCard {
   @protected
   @override
   Future<String> _getAlias(String id) async =>
-      gFFI.abModel.find(id)?.alias ?? '';
+      gFFI.abModel.find(id, abName: peerOwnerAbName)?.alias ?? '';
 
   MenuEntryBase<String> _changeSharedAbPassword() {
     return MenuEntryButton<String>(
@@ -1319,7 +1342,8 @@ class AddressBookPeerCard extends BasePeerCard {
         style: style,
       ),
       proc: () {
-        setSharedAbPasswordDialog(gFFI.abModel.currentName.value, peer);
+        setSharedAbPasswordDialog(
+            peerOwnerAbName ?? gFFI.abModel.currentName.value, peer);
       },
       padding: super.menuPadding,
       dismissOnClicked: true,
@@ -1608,6 +1632,8 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
   var password = '';
   bool isSharedPassword = false;
   if (tab == PeerTabIndex.ab) {
+    // A global-search row can come from a shared book while a personal one is open.
+    final ownerAbName = gFFI.abModel.peerAbName(peer.id);
     // If recent peer's alias is empty, set it to ab's alias
     // Because the platform is not set, it may not take effect, but it is more important not to display if the connection is not successful
     if (peer.alias.isNotEmpty &&
@@ -1617,13 +1643,14 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
         alias: peer.alias,
       );
     }
-    if (!gFFI.abModel.current.isPersonal()) {
+    if (!gFFI.abModel.abOf(ownerAbName).isPersonal()) {
       if (peer.password.isNotEmpty) {
         password = peer.password;
         isSharedPassword = true;
       }
       if (password.isEmpty) {
-        final abPassword = gFFI.abModel.getdefaultSharedPassword();
+        final abPassword =
+            gFFI.abModel.getdefaultSharedPassword(abName: ownerAbName);
         if (abPassword != null) {
           password = abPassword;
           isSharedPassword = true;

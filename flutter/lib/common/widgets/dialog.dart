@@ -2074,10 +2074,11 @@ void deleteConfirmDialog(Function onSubmit, String title) async {
 }
 
 void editAbTagDialog(
-    List<dynamic> currentTags, Function(List<dynamic>) onSubmit) {
+    List<dynamic> currentTags, Function(List<dynamic>) onSubmit,
+    {String? abName}) {
   var isInProgress = false;
 
-  final tags = List.of(gFFI.abModel.currentAbTags);
+  final tags = List.of(gFFI.abModel.abOf(abName).tags);
   var selectedTag = currentTags.obs;
 
   gFFI.dialogManager.show((setState, close, context) {
@@ -2126,9 +2127,9 @@ void editAbTagDialog(
   });
 }
 
-void editAbPeerNoteDialog(String id) {
+void editAbPeerNoteDialog(String id, {String? abName}) {
   var isInProgress = false;
-  final currentNote = gFFI.abModel.getPeerNote(id);
+  final currentNote = gFFI.abModel.getPeerNote(id, abName: abName);
   var controller = TextEditingController(text: currentNote);
 
   gFFI.dialogManager.show((setState, close, context) {
@@ -2136,7 +2137,8 @@ void editAbPeerNoteDialog(String id) {
       setState(() {
         isInProgress = true;
       });
-      await gFFI.abModel.changeNote(id: id, note: controller.text);
+      await gFFI.abModel
+          .changeNote(id: id, note: controller.text, abName: abName);
       close();
     }
 
@@ -2488,8 +2490,10 @@ void showWindowsSessionsDialog(
 }
 
 void addPeersToAbDialog(
-  List<Peer> peers,
-) async {
+  List<Peer> peers, {
+  // A book that already holds the peers, so it is not offered as a target.
+  String? excludeAbName,
+}) async {
   Future<bool> addTo(String abname) async {
     final mapList = peers.map((e) {
       var json = e.toJson();
@@ -2519,9 +2523,11 @@ void addPeersToAbDialog(
   final names = gFFI.abModel.addressBooksCanWrite();
   RxString currentName = gFFI.abModel.currentName.value.obs;
   TextEditingController controller = TextEditingController();
-  if (gFFI.peerTabModel.currentTab == PeerTabIndex.ab.index) {
+  if (gFFI.peerTabModel.currentTab == PeerTabIndex.ab.index &&
+      peers.every((p) => gFFI.abModel.idContainByCurrent(p.id))) {
     names.remove(currentName.value);
   }
+  names.remove(excludeAbName);
   if (names.isEmpty) {
     debugPrint('no address book to add peers to, should not happen');
     return;
@@ -2790,7 +2796,7 @@ void setSharedAbPasswordDialog(String abName, Peer peer) {
                 ),
               ),
             ).workaroundFreezeLinuxMint(),
-            if (!gFFI.abModel.current.isPersonal())
+            if (!gFFI.abModel.abOf(abName).isPersonal())
               Row(children: [
                 Icon(Icons.info, color: Colors.amber).marginOnly(right: 4),
                 Text(
