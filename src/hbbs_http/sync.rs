@@ -418,6 +418,8 @@ fn filter_config_options(options: &mut HashMap<String, String>) {
 async fn handle_config_options(
     mut config_options: HashMap<String, String>,
 ) -> hbb_common::ResultType<()> {
+    #[cfg(not(target_os = "ios"))]
+    let _chk = crate::ipc::CheckIfRestart::new();
     // Check for reset-pwd strategy: clear local password to fall back to preset password.
     // Remove it so it won't be persisted to config file (one-time command).
     if config_options.remove("reset-pwd").map_or(false, |v| v == "Y") {
