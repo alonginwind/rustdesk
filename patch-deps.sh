@@ -204,8 +204,10 @@ if old not in src:
     sys.exit("cannot patch (unexpected content): " + path)
 src = src.replace(old, new, 1)
 
-marker = ')]\n'
-idx = src.index(marker) + len(marker)
+# Anchor the helper on the guarded link!, not on `)]\n`: the cfg attribute
+# above it also ends with `)]`.
+guarded = '#[cfg(not(target_env = "gnu"))]\nwindows_link::link!("api-ms-win-core-winrt-error-l1-1-0.dll" "system" fn RoOriginateErrorW'
+idx = src.index(guarded)
 src = src[:idx] + helper + src[idx:]
 open(path, "w").write(src)
 print("patched " + path)
