@@ -1,7 +1,7 @@
 // Unprivileged consumer of the root `--service`'s DRM/KMS capture stream: the service does the
 // privileged export (open + grab the scanout dma-buf fd), the EGL detile / RGBA convert runs here.
 
-use crate::ipc::{connect_drm, Data, DrmDisplayInfo};
+use crate::ipc::{connect_drm, Data, DmabufDesc, DrmDisplayInfo};
 use hbb_common::{anyhow::anyhow, bail, log, tokio, ResultType};
 use base::message_proto::DisplayInfo;
 use scrap::drm_render::RenderConverter;
@@ -9,7 +9,7 @@ use scrap::drmtap_dl::drmtap_dmabuf_desc;
 use scrap::{Frame, Pixfmt, PixelBuffer, TraitCapturer};
 use std::collections::BTreeMap;
 use std::io;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -35,6 +35,9 @@ const MAX_REPEATS: u8 = 3;
 /// drop. Three of those ticks, so a producer paced at STILL_FPS in motion never reads as still.
 const STILL_AFTER: Duration = Duration::from_millis(100);
 const STILL_FPS: u8 = 30;
+/// A scanout that keeps the same key is still converted once this often: see `ScanoutKey` for
+/// the in-place redraw that makes the key insufficient on its own.
+const UNCHANGED_VERIFY_EVERY: Duration = Duration::from_secs(1);
 
 struct FrameSlot {
     // Row stride is `pixels.len() / height`, possibly padded; the format and the plane rotation
@@ -754,6 +757,90 @@ impl TraitCapturer for IpcDrmCapturer {
     }
 }
 
+/// Why a repeated scanout needs no convert, and when it still gets one anyway.
+///
+/// `ScanoutKey` names the scanout as the producer exported it: the libdrmtap packet (or the
+/// single-buffer descriptor) and the `(st_dev, st_ino)` of every dma-buf that came with it.
+/// The producer's KMS state only changes when the compositor commits — a new framebuffer
+/// brings a new fb_id and/or dma-buf inode — while a still screen exports the exact same
+/// description tick after tick, which is what the old pipeline converted ~30 times a second.
+/// libdrmtap's EGL import cache keys on the same (fb_id, inode) pair for the same reason.
+///
+/// It is NOT a content key. The compositor may draw into the framebuffer it is already
+/// scanning out, leaving every exported field identical while the pixels move (drmtap.h
+/// warns about this under `fb_id`), so recv_thread converts again once
+/// UNCHANGED_VERIFY_EVERY has passed since the last real convert. That bounds an in-place
+/// redraw to that interval; a normal page flip to another buffer changes the key and is
+/// converted at once.
+#[derive(PartialEq, Eq)]
+struct ScanoutKey {
+    packet: Vec<u8>,
+    fb_id: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    modifier: u64,
+    num_planes: u32,
+    offsets: [u32; 4],
+    pitches: [u32; 4],
+    hdr_eotf: u32,
+    hdr_max_nits: u32,
+    plane_rotation: Option<u32>,
+    buffers: Vec<(u64, u64)>,
+}
+
+impl ScanoutKey {
+    /// Compares against the next frame without cloning its packet: only a stored key owns one.
+    fn matches(&self, desc: &DmabufDesc, buffers: &[(u64, u64)]) -> bool {
+        self.packet == desc.packet
+            && self.fb_id == desc.fb_id
+            && self.width == desc.width
+            && self.height == desc.height
+            && self.format == desc.format
+            && self.modifier == desc.modifier
+            && self.num_planes == desc.num_planes
+            && self.offsets == desc.offsets
+            && self.pitches == desc.pitches
+            && self.hdr_eotf == desc.hdr_eotf
+            && self.hdr_max_nits == desc.hdr_max_nits
+            && self.plane_rotation == desc.plane_rotation
+            && self.buffers.as_slice() == buffers
+    }
+}
+
+/// `None` when a fd cannot be stat'ed: an unknown buffer identity must never compare equal
+/// to the previous one and skip a convert.
+fn scanout_buffers(fds: &[OwnedFd]) -> Option<Vec<(u64, u64)>> {
+    let mut buffers = Vec::with_capacity(fds.len());
+    for fd in fds {
+        let mut st: hbb_common::libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fd is an open descriptor (received with the message); `st` is valid storage.
+        if unsafe { hbb_common::libc::fstat(fd.as_raw_fd(), &mut st as *mut _) } != 0 {
+            return None;
+        }
+        buffers.push((st.st_dev as u64, st.st_ino as u64));
+    }
+    Some(buffers)
+}
+
+fn scanout_key(desc: &DmabufDesc, buffers: Vec<(u64, u64)>) -> ScanoutKey {
+    ScanoutKey {
+        packet: desc.packet.clone(),
+        fb_id: desc.fb_id,
+        width: desc.width,
+        height: desc.height,
+        format: desc.format,
+        modifier: desc.modifier,
+        num_planes: desc.num_planes,
+        offsets: desc.offsets,
+        pitches: desc.pitches,
+        hdr_eotf: desc.hdr_eotf,
+        hdr_max_nits: desc.hdr_max_nits,
+        plane_rotation: desc.plane_rotation,
+        buffers,
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn recv_thread(
     display: i32,
@@ -871,6 +958,8 @@ async fn recv_thread(
     let mut pending_cursor: Option<(u64, u32, u32, i32, i32, bool, Vec<u8>)> = None;
     // The shape being measured, or None: hidden, kernel-measured, or no context for this stream.
     let mut cal: Option<CursorCal> = None;
+    // The scanout last converted and when: a repeat of it skips the convert (see ScanoutKey).
+    let mut last_scanout: Option<(ScanoutKey, Instant)> = None;
     let end_reason = loop {
         if stop.load(Ordering::SeqCst) {
             break "stopped".to_owned();
@@ -906,64 +995,84 @@ async fn recv_thread(
                         cursor_epoch,
                     );
                 }
-                let conv = match converter.as_mut() {
-                    Some(c) => c,
-                    None => break "no DRM render node; cannot convert dma-buf frame".to_owned(),
+                // The same scanout again (same packet/descriptor and same dma-bufs) costs
+                // nothing to recognise and would only make the GPU convert identical pixels:
+                // skip the convert, its copy and frame()'s full-frame compare. A scanout the
+                // compositor draws into in place keeps the key, so convert anyway once
+                // UNCHANGED_VERIFY_EVERY has passed since the last real convert.
+                let buffers = scanout_buffers(&recv_fd);
+                let unchanged = match (&last_scanout, &buffers) {
+                    (Some((last, at)), Some(buffers)) => {
+                        at.elapsed() < UNCHANGED_VERIFY_EVERY && last.matches(&desc, buffers)
+                    }
+                    _ => false,
                 };
-                // Valid in THIS process; -1 is an import-once cache hit on `fb_id`.
-                let received_fd: RawFd = if desc.has_fd {
-                    match recv_fd.first() {
-                        Some(f) => f.as_raw_fd(),
-                        None => {
-                            break "dma-buf frame set has_fd but carried no SCM_RIGHTS fd".to_owned()
+                if !unchanged {
+                    let conv = match converter.as_mut() {
+                        Some(c) => c,
+                        None => break "no DRM render node; cannot convert dma-buf frame".to_owned(),
+                    };
+                    // Valid in THIS process; -1 is an import-once cache hit on `fb_id`.
+                    let received_fd: RawFd = if desc.has_fd {
+                        match recv_fd.first() {
+                            Some(f) => f.as_raw_fd(),
+                            None => {
+                                break "dma-buf frame set has_fd but carried no SCM_RIGHTS fd".to_owned()
+                            }
                         }
-                    }
-                } else {
-                    -1
-                };
-                let mut ddesc = drmtap_dmabuf_desc {
-                    dma_buf_fd: -1,
-                    width: desc.width,
-                    height: desc.height,
-                    format: desc.format,
-                    modifier: desc.modifier,
-                    fb_id: desc.fb_id,
-                    // RAW: `drm_render::convert` REJECTS an out-of-range count rather than
-                    // clamping, so the count the C reads is the one that was validated.
-                    num_planes: desc.num_planes,
-                    offsets: desc.offsets,
-                    pitches: desc.pitches,
-                    hdr_eotf: desc.hdr_eotf,
-                    hdr_max_nits: desc.hdr_max_nits,
-                };
-                let converted = if desc.packet.is_empty() {
-                    conv.convert(&mut ddesc, received_fd)
-                } else {
-                    let fds: Vec<RawFd> = recv_fd.iter().map(|f| f.as_raw_fd()).collect();
-                    conv.convert_packet(&desc.packet, &fds)
-                };
-                match converted {
-                    Ok((data, w, h, fmt)) => {
-                        // Borrowed from the render context, valid only until the next convert.
-                        // Copy into a recycled buffer, and OUTSIDE the slot lock, so a
-                        // multi-megabyte memcpy never holds the encoder off the slot.
-                        let mut buf = shared.slot.lock().unwrap().take_free().unwrap_or_default();
-                        buf.clear();
-                        buf.extend_from_slice(data);
-                        // A packet's rotation is known after the convert (composed or one layer).
-                        let rotation = if desc.packet.is_empty() {
-                            desc.plane_rotation
-                        } else {
-                            conv.plane_rotation()
-                        };
-                        let mut slot = shared.slot.lock().unwrap();
-                        slot.publish(w as usize, h as usize, fmt, rotation, buf);
-                        shared.cv.notify_one();
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(err) => {
-                        drm_note_convert_failed(&our_key, !desc.packet.is_empty());
-                        break format!("convert: {err}");
+                    } else {
+                        -1
+                    };
+                    let mut ddesc = drmtap_dmabuf_desc {
+                        dma_buf_fd: -1,
+                        width: desc.width,
+                        height: desc.height,
+                        format: desc.format,
+                        modifier: desc.modifier,
+                        fb_id: desc.fb_id,
+                        // RAW: `drm_render::convert` REJECTS an out-of-range count rather than
+                        // clamping, so the count the C reads is the one that was validated.
+                        num_planes: desc.num_planes,
+                        offsets: desc.offsets,
+                        pitches: desc.pitches,
+                        hdr_eotf: desc.hdr_eotf,
+                        hdr_max_nits: desc.hdr_max_nits,
+                    };
+                    let converted = if desc.packet.is_empty() {
+                        conv.convert(&mut ddesc, received_fd)
+                    } else {
+                        let fds: Vec<RawFd> = recv_fd.iter().map(|f| f.as_raw_fd()).collect();
+                        conv.convert_packet(&desc.packet, &fds)
+                    };
+                    match converted {
+                        Ok((data, w, h, fmt)) => {
+                            // Borrowed from the render context, valid only until the next convert.
+                            // Copy into a recycled buffer, and OUTSIDE the slot lock, so a
+                            // multi-megabyte memcpy never holds the encoder off the slot.
+                            let mut buf = shared.slot.lock().unwrap().take_free().unwrap_or_default();
+                            buf.clear();
+                            buf.extend_from_slice(data);
+                            // A packet's rotation is known after the convert (composed or one layer).
+                            let rotation = if desc.packet.is_empty() {
+                                desc.plane_rotation
+                            } else {
+                                conv.plane_rotation()
+                            };
+                            let mut slot = shared.slot.lock().unwrap();
+                            slot.publish(w as usize, h as usize, fmt, rotation, buf);
+                            shared.cv.notify_one();
+                            last_scanout =
+                                buffers.map(|buffers| (scanout_key(&desc, buffers), Instant::now()));
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            // A transient failure must not keep this scanout skipped: retry on
+                            // the next arrival rather than after UNCHANGED_VERIFY_EVERY.
+                            last_scanout = None;
+                        }
+                        Err(err) => {
+                            drm_note_convert_failed(&our_key, !desc.packet.is_empty());
+                            break format!("convert: {err}");
+                        }
                     }
                 }
                 // `recv_fd` closes at the end of this iteration, AFTER convert imported it.
