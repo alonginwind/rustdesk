@@ -7,8 +7,10 @@
 source_md5() {
     # Sorted, so the digest does not depend on directory-entry order; pruned, so generated
     # trees (target/, build/, .dart_tool/, flutter's ephemeral/) stay out of it.
+    # src/version.rs is rewritten by build.rs' gen_version() with a minute-resolution
+    # BUILD_DATE on every build-script run, so it would change the digest on its own.
     find "$@" \( -name target -o -name build -o -name .dart_tool -o -name ephemeral \
-        -o -name .git \) -prune -o -type f -print0 2>/dev/null |
+        -o -name .git -o -path 'src/version.rs' \) -prune -o -type f -print0 2>/dev/null |
         sort -z | xargs -0 -r md5sum | md5sum | cut -d' ' -f1
 }
 
