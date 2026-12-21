@@ -52,12 +52,15 @@ pub struct HwRamEncoderConfig {
     pub keyframe_interval: Option<usize>,
 }
 
+const DMABUF_FAIL_LIMIT: u32 = 3;
+
 pub struct HwRamEncoder {
     encoder: Encoder,
     pub format: DataFormat,
     pub pixfmt: AVPixelFormat,
     bitrate: u32, //kbs
     config: HwRamEncoderConfig,
+    dmabuf_fail_streak: u32,
 }
 
 /// Bitrate ratio -> CQP qp for drivers that reject rate control and fall back to
@@ -113,6 +116,7 @@ impl EncoderApi for HwRamEncoder {
                         pixfmt: ctx.pixfmt,
                         bitrate,
                         config,
+                        dmabuf_fail_streak: 0,
                     }),
                     Err(_) => Err(anyhow!(format!("Failed to create encoder"))),
                 }
@@ -124,10 +128,14 @@ impl EncoderApi for HwRamEncoder {
     fn encode_to_message(&mut self, input: EncodeInput, ms: i64) -> ResultType<VideoFrame> {
         let mut vf = VideoFrame::new();
         let mut frames = Vec::new();
-        for frame in self
-            .encode(input.yuv()?, ms)
-            .with_context(|| "Failed to encode")?
-        {
+        #[cfg(all(x11, feature = "wayland", target_os = "linux", feature = "drm"))]
+        let encoded = match &input {
+            EncodeInput::Dmabuf(frame) => self.encode_dmabuf(frame, ms),
+            _ => self.encode(input.yuv()?, ms),
+        };
+        #[cfg(not(all(x11, feature = "wayland", target_os = "linux", feature = "drm")))]
+        let encoded = self.encode(input.yuv()?, ms);
+        for frame in encoded.with_context(|| "Failed to encode")? {
             frames.push(EncodedVideoFrame {
                 data: Bytes::from(frame.data),
                 pts: frame.pts,
@@ -176,6 +184,12 @@ impl EncoderApi for HwRamEncoder {
                 self.encoder.offset[1] as _
             },
         }
+    }
+
+    fn supports_dmabuf(&self) -> bool {
+        self.pixfmt == AVPixelFormat::AV_PIX_FMT_NV12
+            && self.config.name.contains("vaapi")
+            && self.dmabuf_fail_streak < DMABUF_FAIL_LIMIT
     }
 
     #[cfg(feature = "vram")]
@@ -250,6 +264,36 @@ impl HwRamEncoder {
                 Ok(data)
             }
             Err(code) => Err(anyhow!("RAM encode failed: {}", code)),
+        }
+    }
+
+    #[cfg(all(x11, feature = "wayland", target_os = "linux", feature = "drm"))]
+    fn encode_dmabuf(
+        &mut self,
+        frame: &crate::DmabufFrame,
+        ms: i64,
+    ) -> ResultType<Vec<EncodeFrame>> {
+        let desc = hwcodec::ffmpeg_ram::FfmpegRamDmabuf {
+            fd: frame.fd(),
+            width: frame.width() as _,
+            height: frame.height() as _,
+            format: frame.format(),
+            modifier: frame.modifier(),
+            num_planes: frame.num_planes(),
+            offsets: frame.offsets(),
+            pitches: frame.pitches(),
+        };
+        match self.encoder.encode_dmabuf(&desc, ms) {
+            Ok(v) => {
+                self.dmabuf_fail_streak = 0;
+                let mut data = Vec::<EncodeFrame>::new();
+                data.append(v);
+                Ok(data)
+            }
+            Err(code) => {
+                self.dmabuf_fail_streak = self.dmabuf_fail_streak.saturating_add(1);
+                Err(anyhow!("RAM dmabuf encode failed: {}", code))
+            }
         }
     }
 

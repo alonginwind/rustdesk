@@ -6,7 +6,7 @@ use hbb_common::{anyhow::anyhow, bail, log, tokio, ResultType};
 use base::message_proto::DisplayInfo;
 use scrap::drm_render::RenderConverter;
 use scrap::drmtap_dl::drmtap_dmabuf_desc;
-use scrap::{Frame, Pixfmt, PixelBuffer, TraitCapturer};
+use scrap::{DmabufFrame, Frame, Pixfmt, PixelBuffer, TraitCapturer};
 use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -30,6 +30,8 @@ const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// that reaches it restarts static_refresh, so an endless beat would re-encode a still screen for ever.
 const REPEAT_EVERY: Duration = Duration::from_secs(1);
 const MAX_REPEATS: u8 = 3;
+/// Consecutive NV12 dma-buf convert failures after which the stream returns to CPU frames.
+const NV12_FAIL_LIMIT: u32 = 3;
 /// After this long without a new frame the screen reads as still, and the producer is asked for at
 /// most STILL_FPS, its old 33 ms tick: grabbing a still screen faster only feeds frame() repeats to
 /// drop. Three of those ticks, so a producer paced at STILL_FPS in motion never reads as still.
@@ -39,10 +41,15 @@ const STILL_FPS: u8 = 30;
 /// the in-place redraw that makes the key insufficient on its own.
 const UNCHANGED_VERIFY_EVERY: Duration = Duration::from_secs(1);
 
+enum FrameBuf {
+    Pixels(Vec<u8>),
+    Dmabuf(DmabufFrame),
+}
+
 struct FrameSlot {
     // Row stride is `pixels.len() / height`, possibly padded; the format and the plane rotation
     // the producer read for this frame (`DmabufDesc::plane_rotation`) are per frame.
-    latest: Option<(usize, usize, Pixfmt, Option<u32>, Vec<u8>)>,
+    latest: Option<(usize, usize, Pixfmt, Option<u32>, FrameBuf)>,
     // TWO slots: two buffers can be idle at once -- the receive path takes one and publishes in two
     // SEPARATE acquisitions, so the encoder can hand its borrow back in between.
     free: [Option<Vec<u8>>; 2],
@@ -58,8 +65,32 @@ impl FrameSlot {
         plane_rotation: Option<u32>,
         buf: Vec<u8>,
     ) {
+        self.publish_frame(w, h, fmt, plane_rotation, FrameBuf::Pixels(buf));
+    }
+
+    fn publish_dmabuf(
+        &mut self,
+        w: usize,
+        h: usize,
+        fmt: Pixfmt,
+        plane_rotation: Option<u32>,
+        frame: DmabufFrame,
+    ) {
+        self.publish_frame(w, h, fmt, plane_rotation, FrameBuf::Dmabuf(frame));
+    }
+
+    fn publish_frame(
+        &mut self,
+        w: usize,
+        h: usize,
+        fmt: Pixfmt,
+        plane_rotation: Option<u32>,
+        buf: FrameBuf,
+    ) {
         if let Some((.., old)) = self.latest.take() {
-            self.recycle(old);
+            if let FrameBuf::Pixels(old) = old {
+                self.recycle(old);
+            }
         }
         self.latest = Some((w, h, fmt, plane_rotation, buf));
     }
@@ -67,6 +98,12 @@ impl FrameSlot {
     fn recycle(&mut self, buf: Vec<u8>) {
         if let Some(slot) = self.free.iter_mut().find(|s| s.is_none()) {
             *slot = Some(buf);
+        }
+    }
+
+    fn recycle_frame(&mut self, buf: FrameBuf) {
+        if let FrameBuf::Pixels(buf) = buf {
+            self.recycle(buf);
         }
     }
 
@@ -99,6 +136,11 @@ struct Shared {
     // 0 until the first frame() call, which keeps the producer on its old 33 ms tick.
     demand_fps: std::sync::atomic::AtomicU8,
     pace: Mutex<EncoderPace>,
+    // Set by `set_dmabuf_output(true)`; the receive thread switches its converter to NV12 dma-buf
+    // output when it sees this, and clears it if NV12 output cannot be enabled or keeps failing.
+    dmabuf_requested: AtomicBool,
+    // Whether the receive thread opened a render-node convert context (set before the handshake).
+    has_converter: AtomicBool,
 }
 
 /// The encoder's own time per frame: from a frame() call that returned a frame to the next call,
@@ -512,6 +554,8 @@ impl IpcDrmCapturer {
             cal_context: Mutex::new(None),
             demand_fps: std::sync::atomic::AtomicU8::new(0),
             pace: Mutex::new(EncoderPace::default()),
+            dmabuf_requested: AtomicBool::new(false),
+            has_converter: AtomicBool::new(false),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel::<ResultType<(Vec<DrmDisplayInfo>, usize)>>();
@@ -628,6 +672,7 @@ impl TraitCapturer for IpcDrmCapturer {
                 .demand(Instant::now(), self.returned_at, timeout);
         self.shared.demand_fps.store(demand, Ordering::Relaxed);
         let deadline = Instant::now() + timeout;
+        let mut dmabuf_out: Option<DmabufFrame> = None;
         let repeat = {
             let waited = WaitStamp(&self.shared.pace, Instant::now());
             let mut slot = self.shared.slot.lock().unwrap();
@@ -650,7 +695,7 @@ impl TraitCapturer for IpcDrmCapturer {
                 // and framebuffer keep their size). Rebuild for the new transform; not counted
                 // against health: the layout moved, the display did not fail.
                 if scrap::wayland::display::wayland_snapshot_generation() != self.snapshot_gen {
-                    self.shared.slot.lock().unwrap().recycle(buf);
+                    self.shared.slot.lock().unwrap().recycle_frame(buf);
                     return Err(io::Error::new(
                         io::ErrorKind::Other,
                         format!("drm: display {} layout changed; rebuilding", self.display),
@@ -667,7 +712,7 @@ impl TraitCapturer for IpcDrmCapturer {
                 let t = frame_transform(self.transform, plane_rotation, self.primary_rotation);
                 let (fw, fh) = rotated_dims(t, w, h);
                 if self.session_size.is_some_and(|(sw, sh)| (fw, fh) != (sw, sh)) {
-                    self.shared.slot.lock().unwrap().recycle(buf);
+                    self.shared.slot.lock().unwrap().recycle_frame(buf);
                     if !self.got_frame {
                         self.note_session_without_frame();
                     }
@@ -688,32 +733,53 @@ impl TraitCapturer for IpcDrmCapturer {
                 // The producer grabs on a timer, so a still screen arrives as the same bytes every
                 // tick. `cur` still holds the previous frame; the same bytes in another format are
                 // another picture.
-                let repeat = if t == 0 {
-                    let repeat = fmt == self.cur_fmt && buf == self.cur;
-                    let previous = std::mem::replace(&mut self.cur, buf);
-                    self.shared.slot.lock().unwrap().recycle(previous);
-                    repeat
-                } else if !matches!(fmt, Pixfmt::BGRA | Pixfmt::RGBA) {
-                    // Unreachable with today's producers (the convert path emits 4-byte pixels
-                    // and the CPU path hardcodes BGRA); kept so a future non-4-byte producer
-                    // fails the session instead of shearing the image.
-                    self.shared.slot.lock().unwrap().recycle(buf);
-                    if !self.got_frame {
-                        self.note_session_without_frame();
+                let repeat = match buf {
+                    FrameBuf::Pixels(buf) => {
+                        if t == 0 {
+                            let repeat = fmt == self.cur_fmt && buf == self.cur;
+                            let previous = std::mem::replace(&mut self.cur, buf);
+                            self.shared.slot.lock().unwrap().recycle(previous);
+                            repeat
+                        } else if !matches!(fmt, Pixfmt::BGRA | Pixfmt::RGBA) {
+                            // Unreachable with today's producers (the convert path emits 4-byte pixels
+                            // and the CPU path hardcodes BGRA); kept so a future non-4-byte producer
+                            // fails the session instead of shearing the image.
+                            self.shared.slot.lock().unwrap().recycle(buf);
+                            if !self.got_frame {
+                                self.note_session_without_frame();
+                            }
+                            return Err(io::Error::new(
+                                io::ErrorKind::Other,
+                                format!(
+                                    "drm: display {} delivered {fmt:?} on a rotated output; rebuilding",
+                                    self.display
+                                ),
+                            ));
+                        } else {
+                            unrotate_bgra(&buf, w, h, t, &mut self.spare);
+                            let repeat = fmt == self.cur_fmt && self.spare == self.cur;
+                            std::mem::swap(&mut self.cur, &mut self.spare);
+                            self.shared.slot.lock().unwrap().recycle(buf);
+                            repeat
+                        }
                     }
-                    return Err(io::Error::new(
-                        io::ErrorKind::Other,
-                        format!(
-                            "drm: display {} delivered {fmt:?} on a rotated output; rebuilding",
-                            self.display
-                        ),
-                    ));
-                } else {
-                    unrotate_bgra(&buf, w, h, t, &mut self.spare);
-                    let repeat = fmt == self.cur_fmt && self.spare == self.cur;
-                    std::mem::swap(&mut self.cur, &mut self.spare);
-                    self.shared.slot.lock().unwrap().recycle(buf);
-                    repeat
+                    FrameBuf::Dmabuf(frame) => {
+                        if t != 0 {
+                            // A rotated output needs a CPU turn the dma-buf cannot do: fall
+                            // back to CPU frames for the rest of the session.
+                            self.shared.dmabuf_requested.store(false, Ordering::Relaxed);
+                            log::warn!(
+                                "drm: display {} needs a {t}-degree turn; keeping CPU frames",
+                                self.display
+                            );
+                            drop(frame);
+                            return Err(io::ErrorKind::WouldBlock.into());
+                        }
+                        dmabuf_out = Some(frame);
+                        // No pixel comparison for a dma-buf: every converted frame is new
+                        // (unchanged scanouts are already skipped on the receive side).
+                        false
+                    }
                 };
                 self.cur_w = fw;
                 self.cur_h = fh;
@@ -748,12 +814,45 @@ impl TraitCapturer for IpcDrmCapturer {
         }
         self.repeats = if repeat { self.repeats + 1 } else { 0 };
         self.returned_at = Instant::now();
-        Ok(Frame::PixelBuffer(PixelBuffer::new(
-            &self.cur,
-            self.cur_fmt,
-            self.cur_w,
-            self.cur_h,
-        )))
+        if let Some(frame) = dmabuf_out {
+            Ok(Frame::Dmabuf(frame))
+        } else {
+            Ok(Frame::PixelBuffer(PixelBuffer::new(
+                &self.cur,
+                self.cur_fmt,
+                self.cur_w,
+                self.cur_h,
+            )))
+        }
+    }
+
+    fn set_dmabuf_output(&mut self, enable: bool) -> bool {
+        if !enable {
+            self.shared.dmabuf_requested.store(false, Ordering::Relaxed);
+            return false;
+        }
+        // Rotation is undone on the CPU for pixel frames; a scanout dma-buf cannot be turned.
+        if self.transform != 0
+            || self.primary_rotation.map(plane_degrees).unwrap_or(0) != 0
+        {
+            log::info!(
+                "drm: display {} is rotated; keeping CPU frames",
+                self.display
+            );
+            self.shared.dmabuf_requested.store(false, Ordering::Relaxed);
+            return false;
+        }
+        let has_api = scrap::drmtap_dl::get().is_some_and(|lib| lib.nv12.is_some());
+        if !has_api || !self.shared.has_converter.load(Ordering::Relaxed) {
+            self.shared.dmabuf_requested.store(false, Ordering::Relaxed);
+            return false;
+        }
+        self.shared.dmabuf_requested.store(true, Ordering::Relaxed);
+        true
+    }
+
+    fn dmabuf_output_enabled(&self) -> bool {
+        self.shared.dmabuf_requested.load(Ordering::Relaxed)
     }
 }
 
@@ -923,6 +1022,7 @@ async fn recv_thread(
         RenderConverter::open_render(Some(render_node.as_str()))
     };
     let need_cpu = converter.is_none();
+    shared.has_converter.store(!need_cpu, Ordering::Relaxed);
     if need_cpu {
         log::info!(
             "drm: requesting the CPU-converted frame path for display {display} ({})",
@@ -960,6 +1060,9 @@ async fn recv_thread(
     let mut cal: Option<CursorCal> = None;
     // The scanout last converted and when: a repeat of it skips the convert (see ScanoutKey).
     let mut last_scanout: Option<(ScanoutKey, Instant)> = None;
+    // Whether the render context currently converts to NV12 dma-buf output, and consecutive failures.
+    let mut dmabuf_on = false;
+    let mut nv12_fail_streak = 0u32;
     let end_reason = loop {
         if stop.load(Ordering::SeqCst) {
             break "stopped".to_owned();
@@ -1001,17 +1104,57 @@ async fn recv_thread(
                 // compositor draws into in place keeps the key, so convert anyway once
                 // UNCHANGED_VERIFY_EVERY has passed since the last real convert.
                 let buffers = scanout_buffers(&recv_fd);
-                let unchanged = match (&last_scanout, &buffers) {
-                    (Some((last, at)), Some(buffers)) => {
-                        at.elapsed() < UNCHANGED_VERIFY_EVERY && last.matches(&desc, buffers)
-                    }
-                    _ => false,
-                };
+                // The EGL context is thread-local: enabling or disabling NV12 output happens
+                // here, on the receive thread that owns the converter.
+                let want_dmabuf = shared.dmabuf_requested.load(Ordering::Relaxed);
+                // A change of output kind needs a fresh convert even of an unchanged scanout:
+                // the CPU pixels or the NV12 dma-buf for it do not exist yet.
+                let output_switch = want_dmabuf != dmabuf_on;
+                let unchanged = !output_switch
+                    && match (&last_scanout, &buffers) {
+                        (Some((last, at)), Some(buffers)) => {
+                            at.elapsed() < UNCHANGED_VERIFY_EVERY && last.matches(&desc, buffers)
+                        }
+                        _ => false,
+                    };
                 if !unchanged {
                     let conv = match converter.as_mut() {
                         Some(c) => c,
                         None => break "no DRM render node; cannot convert dma-buf frame".to_owned(),
                     };
+                    if want_dmabuf != dmabuf_on {
+                        if want_dmabuf {
+                            if conv.has_dmabuf_output() {
+                                match conv.set_dmabuf_output(true) {
+                                    Ok(()) => {
+                                        dmabuf_on = true;
+                                        log::info!(
+                                            "drm: display {display}: NV12 dma-buf output enabled"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        shared.dmabuf_requested.store(false, Ordering::Relaxed);
+                                        log::warn!(
+                                            "drm: display {display}: NV12 dma-buf output unavailable ({err}); keeping CPU frames"
+                                        );
+                                    }
+                                }
+                            } else {
+                                shared.dmabuf_requested.store(false, Ordering::Relaxed);
+                                log::warn!(
+                                    "drm: display {display}: libdrmtap has no NV12 dma-buf output; \
+                                     keeping CPU frames"
+                                );
+                            }
+                        } else {
+                            if let Err(err) = conv.set_dmabuf_output(false) {
+                                log::warn!(
+                                    "drm: display {display}: disabling NV12 dma-buf output failed: {err}"
+                                );
+                            }
+                            dmabuf_on = false;
+                        }
+                    }
                     // Valid in THIS process; -1 is an import-once cache hit on `fb_id`.
                     let received_fd: RawFd = if desc.has_fd {
                         match recv_fd.first() {
@@ -1038,40 +1181,94 @@ async fn recv_thread(
                         hdr_eotf: desc.hdr_eotf,
                         hdr_max_nits: desc.hdr_max_nits,
                     };
-                    let converted = if desc.packet.is_empty() {
-                        conv.convert(&mut ddesc, received_fd)
-                    } else {
-                        let fds: Vec<RawFd> = recv_fd.iter().map(|f| f.as_raw_fd()).collect();
-                        conv.convert_packet(&desc.packet, &fds)
-                    };
-                    match converted {
-                        Ok((data, w, h, fmt)) => {
-                            // Borrowed from the render context, valid only until the next convert.
-                            // Copy into a recycled buffer, and OUTSIDE the slot lock, so a
-                            // multi-megabyte memcpy never holds the encoder off the slot.
-                            let mut buf = shared.slot.lock().unwrap().take_free().unwrap_or_default();
-                            buf.clear();
-                            buf.extend_from_slice(data);
-                            // A packet's rotation is known after the convert (composed or one layer).
-                            let rotation = if desc.packet.is_empty() {
-                                desc.plane_rotation
-                            } else {
-                                conv.plane_rotation()
-                            };
-                            let mut slot = shared.slot.lock().unwrap();
-                            slot.publish(w as usize, h as usize, fmt, rotation, buf);
-                            shared.cv.notify_one();
-                            last_scanout =
-                                buffers.map(|buffers| (scanout_key(&desc, buffers), Instant::now()));
+                    let mut buffers = buffers;
+                    let mut done = false;
+                    if want_dmabuf && dmabuf_on {
+                        let nv12 = if desc.packet.is_empty() {
+                            conv.convert_dmabuf_nv12(&mut ddesc, received_fd)
+                        } else {
+                            let fds: Vec<RawFd> = recv_fd.iter().map(|f| f.as_raw_fd()).collect();
+                            conv.convert_packet_nv12(&desc.packet, &fds)
+                        };
+                        match nv12 {
+                            Ok(frame) => {
+                                nv12_fail_streak = 0;
+                                let rotation = if desc.packet.is_empty() {
+                                    desc.plane_rotation
+                                } else {
+                                    conv.plane_rotation()
+                                };
+                                let (w, h) =
+                                    (frame.width() as usize, frame.height() as usize);
+                                let mut slot = shared.slot.lock().unwrap();
+                                slot.publish_dmabuf(w, h, Pixfmt::NV12, rotation, frame);
+                                shared.cv.notify_one();
+                                last_scanout = buffers
+                                    .take()
+                                    .map(|b| (scanout_key(&desc, b), Instant::now()));
+                                done = true;
+                            }
+                            Err(err) => {
+                                nv12_fail_streak += 1;
+                                if nv12_fail_streak == 1 || nv12_fail_streak >= NV12_FAIL_LIMIT {
+                                    if err.kind() == io::ErrorKind::WouldBlock {
+                                        log::debug!(
+                                            "drm: display {display}: NV12 dma-buf convert transient failure: {err}"
+                                        );
+                                    } else {
+                                        log::warn!(
+                                            "drm: display {display}: NV12 dma-buf convert failed: {err}"
+                                        );
+                                    }
+                                }
+                                if nv12_fail_streak >= NV12_FAIL_LIMIT {
+                                    shared.dmabuf_requested.store(false, Ordering::Relaxed);
+                                    log::warn!(
+                                        "drm: display {display}: NV12 dma-buf output failed \
+                                         {nv12_fail_streak} times in a row; returning to CPU frames"
+                                    );
+                                }
+                            }
                         }
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                            // A transient failure must not keep this scanout skipped: retry on
-                            // the next arrival rather than after UNCHANGED_VERIFY_EVERY.
-                            last_scanout = None;
-                        }
-                        Err(err) => {
-                            drm_note_convert_failed(&our_key, !desc.packet.is_empty());
-                            break format!("convert: {err}");
+                    }
+                    if !done {
+                        let converted = if desc.packet.is_empty() {
+                            conv.convert(&mut ddesc, received_fd)
+                        } else {
+                            let fds: Vec<RawFd> = recv_fd.iter().map(|f| f.as_raw_fd()).collect();
+                            conv.convert_packet(&desc.packet, &fds)
+                        };
+                        match converted {
+                            Ok((data, w, h, fmt)) => {
+                                // Borrowed from the render context, valid only until the next convert.
+                                // Copy into a recycled buffer, and OUTSIDE the slot lock, so a
+                                // multi-megabyte memcpy never holds the encoder off the slot.
+                                let mut buf =
+                                    shared.slot.lock().unwrap().take_free().unwrap_or_default();
+                                buf.clear();
+                                buf.extend_from_slice(data);
+                                // A packet's rotation is known after the convert (composed or one layer).
+                                let rotation = if desc.packet.is_empty() {
+                                    desc.plane_rotation
+                                } else {
+                                    conv.plane_rotation()
+                                };
+                                let mut slot = shared.slot.lock().unwrap();
+                                slot.publish(w as usize, h as usize, fmt, rotation, buf);
+                                shared.cv.notify_one();
+                                last_scanout = buffers
+                                    .take()
+                                    .map(|b| (scanout_key(&desc, b), Instant::now()));
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                                // A transient failure must not keep this scanout skipped: retry on
+                                // the next arrival rather than after UNCHANGED_VERIFY_EVERY.
+                                last_scanout = None;
+                            }
+                            Err(err) => {
+                                drm_note_convert_failed(&our_key, !desc.packet.is_empty());
+                                break format!("convert: {err}");
+                            }
                         }
                     }
                 }
@@ -2687,6 +2884,8 @@ mod drm_capturer_tests {
                 cal_context: Mutex::new(None),
                 demand_fps: std::sync::atomic::AtomicU8::new(0),
                 pace: Mutex::new(EncoderPace::default()),
+                dmabuf_requested: AtomicBool::new(false),
+                has_converter: AtomicBool::new(false),
             }),
             stop: Arc::new(AtomicBool::new(false)),
             display: 0,

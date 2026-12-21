@@ -19,6 +19,8 @@ cfg_if! {
                 pub mod drm_reader;
                 #[cfg(all(target_os = "linux", feature = "drm"))]
                 pub mod drm_render;
+                #[cfg(all(target_os = "linux", feature = "drm"))]
+                pub use self::drm_render::DmabufFrame;
                 pub use self::linux::*;
                 pub use self::wayland::set_map_err;
                 pub use self::x11::PixelBuffer;
@@ -166,6 +168,19 @@ pub trait TraitCapturer {
 
     #[cfg(feature = "vram")]
     fn set_output_texture(&mut self, texture: bool);
+
+    /// Requests NV12 dma-buf frames instead of CPU pixel frames (zero-copy on the DRM capture
+    /// path). Returns whether the request was accepted; unsupported or rotated captures keep CPU
+    /// frames, and individual frames may still fall back to CPU pixels.
+    fn set_dmabuf_output(&mut self, _enable: bool) -> bool {
+        false
+    }
+
+    /// Whether dma-buf capture is still active. A capturer can disable it on its own after
+    /// repeated conversion failures.
+    fn dmabuf_output_enabled(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -201,6 +216,8 @@ pub trait TraitPixelBuffer {
 pub enum Frame<'a> {
     PixelBuffer(PixelBuffer<'a>),
     Texture((*mut c_void, usize)),
+    #[cfg(all(x11, feature = "wayland", target_os = "linux", feature = "drm"))]
+    Dmabuf(DmabufFrame),
 }
 
 #[cfg(not(any(target_os = "ios")))]
@@ -209,6 +226,8 @@ impl Frame<'_> {
         match self {
             Frame::PixelBuffer(pixelbuffer) => !pixelbuffer.data().is_empty(),
             Frame::Texture((texture, _)) => !texture.is_null(),
+            #[cfg(all(x11, feature = "wayland", target_os = "linux", feature = "drm"))]
+            Frame::Dmabuf(frame) => frame.fd() >= 0 && frame.width() > 0 && frame.height() > 0,
         }
     }
 
@@ -224,6 +243,14 @@ impl Frame<'_> {
                 Ok(EncodeInput::YUV(yuv))
             }
             Frame::Texture(texture) => Ok(EncodeInput::Texture(*texture)),
+            #[cfg(all(x11, feature = "wayland", target_os = "linux", feature = "drm"))]
+            Frame::Dmabuf(frame) => {
+                // A dma-buf frame does not refresh `yuv`; drop any CPU frame left from before
+                // the NV12 switch (or from a screenshot) so the repeat/static-refresh paths do
+                // not keep re-encoding that stale picture alongside live dma-buf frames.
+                yuv.clear();
+                Ok(EncodeInput::Dmabuf(frame))
+            }
         }
     }
 }
@@ -231,6 +258,8 @@ impl Frame<'_> {
 pub enum EncodeInput<'a> {
     YUV(&'a [u8]),
     Texture((*mut c_void, usize)),
+    #[cfg(all(x11, feature = "wayland", target_os = "linux", feature = "drm"))]
+    Dmabuf(&'a DmabufFrame),
     #[cfg(all(windows, feature = "vram"))]
     Repeat,
 }
@@ -248,6 +277,19 @@ impl<'a> EncodeInput<'a> {
             Self::Texture(f) => Ok(*f),
             _ => bail!("not texture frame"),
         }
+    }
+
+    #[cfg(all(x11, feature = "wayland", target_os = "linux", feature = "drm"))]
+    pub fn dmabuf(&self) -> ResultType<&DmabufFrame> {
+        match self {
+            Self::Dmabuf(f) => Ok(f),
+            _ => bail!("not dmabuf frame"),
+        }
+    }
+
+    #[cfg(all(x11, feature = "wayland", target_os = "linux", feature = "drm"))]
+    pub fn is_dmabuf(&self) -> bool {
+        matches!(self, Self::Dmabuf(_))
     }
 }
 

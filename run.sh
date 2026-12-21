@@ -36,14 +36,38 @@ elif [ "$1" == "linux" ]; then
         # make this run reach build.py, which is what re-fetches the source and rebuilds the .so.
         rm -f target/release/.flutter_hash
     fi
-    # Apply the VAAPI CQP fallback to the hwcodec checkout pinned by Cargo.lock,
-    # so CQP-only drivers (e.g. Gen9.x iHD) can use h264_vaapi. Idempotent; the
+    # Apply the local hwcodec patches to the checkout pinned by Cargo.lock: the
+    # VAAPI CQP fallback (CQP-only drivers, e.g. Gen9.x iHD, can use h264_vaapi)
+    # and NV12 dma-buf import for zero-copy VAAPI encoding. Idempotent; the CQP
     # retry only triggers when the driver rejects bitrate rate control.
-    patch_file="$PWD/.github/patches/hwcodec_vaapi_cqp.diff"
-    # Only the patch itself is gated: applying it is idempotent per checkout (marker grep) and
-    # the fetch below materialises a checkout that is missing.
-    patch_hash="$(md5sum "$patch_file" | cut -d' ' -f1)"
-    if unchanged target/release/.hwcodec_patch "$patch_hash"; then
+    patch_files=(
+        "$PWD/.github/patches/hwcodec_vaapi_cqp.diff"
+        "$PWD/.github/patches/hwcodec_vaapi_dmabuf.diff"
+    )
+    hwcodec_rev="$(grep -A2 '^name = "hwcodec"$' Cargo.lock |
+        grep -oP '^source = "git\+.*#\K[0-9a-f]{40}' | head -n 1)"
+    if [ -z "$hwcodec_rev" ]; then
+        echo "failed to find the hwcodec rev in Cargo.lock" >&2
+        exit 1
+    fi
+    # Skip only when the patch files are unchanged AND the locked checkout still carries both
+    # patches: a bumped rev, fresh checkout, or reset tree must reapply them.
+    hwcodec_patched() {
+        local d
+        for d in "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/hwcodec-*/*/; do
+            if [ -f "$d/cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp" ] && \
+               [ "$(git -C "$d" rev-parse -q --verify HEAD 2>/dev/null)" == "$hwcodec_rev" ] && \
+               grep -q 'cqp_retry_' "$d/cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp" 2>/dev/null && \
+               grep -q 'ffmpeg_ram_encode_dmabuf' "$d/cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp" 2>/dev/null; then
+                return 0
+            fi
+        done
+        return 1
+    }
+    # The patch hash catches edited patches; the checkout check catches a bump or a fresh/reset
+    # checkout with the same patch files. Either changing restores HEAD and reapplies both.
+    patch_hash="$(md5sum "${patch_files[@]}" | md5sum | cut -d' ' -f1)"
+    if unchanged target/release/.hwcodec_patch "$patch_hash" && hwcodec_patched; then
         echo -e "\033[32mhwcodec patch unchanged, skipping\033[0m"
     else
         rm -rf target/release/build/hwcodec-*
@@ -51,20 +75,27 @@ elif [ "$1" == "linux" ]; then
         # A git dependency is only checked out by a fetch; patching anything before that finds
         # no checkout at all and skips silently.
         cargo fetch --locked || exit 1
+        patched=0
         for d in "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/hwcodec-*/*/; do
             if [ -f "$d/cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp" ] && \
-               git -C "$d" rev-parse -q --verify HEAD 2>/dev/null | grep -q '^ec38ebaf2454269d4c5668a57e3813c6e5541be7$' && \
-               ! grep -q 'cqp_retry_' "$d/cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp" 2>/dev/null; then
-                git -C "$d" apply "$patch_file" || exit 1
-                echo "patched hwcodec for VAAPI CQP-only drivers"
+               [ "$(git -C "$d" rev-parse -q --verify HEAD 2>/dev/null)" == "$hwcodec_rev" ]; then
+                git -C "$d" checkout -- . || exit 1
+                git -C "$d" apply "${patch_files[0]}" || exit 1
+                git -C "$d" apply "${patch_files[1]}" || exit 1
+                echo "patched hwcodec for VAAPI CQP-only drivers and dma-buf import"
+                patched=1
             fi
         done
+        if [ "$patched" -ne 1 ]; then
+            echo "no hwcodec checkout at $hwcodec_rev found after cargo fetch" >&2
+            exit 1
+        fi
         echo "$patch_hash" > target/release/.hwcodec_patch
     fi
     # The toolchain and the feature list change the output just as a source edit does.
     rust_features=hwcodec,flutter,unix-file-copy-paste,drm,drm-wake
-    # The patch rewrites hwcodec's C++ source, so it is a build input like any other.
-    rust_hash="$(rustc -vV | sed -n 's/^release: //p') $rust_features $(source_md5 Cargo.toml Cargo.lock build.rs .cargo src libs "$patch_file")"
+    # The patches rewrite hwcodec's C++ source, so they are build inputs like any other.
+    rust_hash="$(rustc -vV | sed -n 's/^release: //p') $rust_features $(source_md5 Cargo.toml Cargo.lock build.rs .cargo src libs "${patch_files[@]}")"
     if unchanged target/release/.rust_hash "$rust_hash" target/release/liblibrustdesk.so; then
         echo -e "\033[32mrust unchanged, skipping cargo build\033[0m"
     else
