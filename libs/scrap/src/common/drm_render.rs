@@ -3,17 +3,158 @@
 // in the UNPRIVILEGED process on this path; the root service loads them only if it falls back to
 // its own CPU-mapped grab (`drmtap_grab_mapped`).
 
-use super::drmtap_dl::{self, drmtap_ctx, drmtap_dmabuf_desc, drmtap_frame_info, DrmtapLib};
+use super::drmtap_dl::{
+    self, drmtap_ctx, drmtap_dmabuf_desc, drmtap_frame_info, drmtap_nv12_frame, DrmtapLib,
+};
 use super::Pixfmt;
 use hbb_common::log;
 use std::ffi::CString;
 use std::io;
 use std::os::fd::RawFd;
+use std::os::raw::c_int;
 
 use super::drm_reader::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
     MAX_DIM, MAX_FRAME_BYTES,
 };
+
+const DRM_FORMAT_NV12: u32 = 0x3231_564e; // 'NV12'
+
+/// An NV12 dma-buf frame converted on the GPU into a VAAPI surface. The surface stays alive until
+/// dropped; `release` is safe from any thread and after the converter was closed, so the frame can
+/// travel to another thread (e.g. an encoder queue).
+pub struct DmabufFrame {
+    raw: drmtap_nv12_frame,
+    release: unsafe extern "C" fn(*mut drmtap_nv12_frame),
+}
+
+// SAFETY: the frame is a plain descriptor; `release` is documented thread-safe by libdrmtap.
+unsafe impl Send for DmabufFrame {}
+
+impl DmabufFrame {
+    pub fn fd(&self) -> RawFd {
+        self.raw.dma_buf_fd
+    }
+
+    pub fn width(&self) -> u32 {
+        self.raw.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.raw.height
+    }
+
+    pub fn format(&self) -> u32 {
+        self.raw.format
+    }
+
+    pub fn modifier(&self) -> u64 {
+        self.raw.modifier
+    }
+
+    pub fn num_planes(&self) -> u32 {
+        self.raw.num_planes
+    }
+
+    pub fn offsets(&self) -> [u32; 2] {
+        self.raw.offsets
+    }
+
+    pub fn pitches(&self) -> [u32; 2] {
+        self.raw.pitches
+    }
+}
+
+impl Drop for DmabufFrame {
+    fn drop(&mut self) {
+        if self.raw.dma_buf_fd >= 0 || !self.raw._priv.is_null() {
+            // SAFETY: `release` came from the libdrmtap that produced `raw` and is thread-safe.
+            unsafe { (self.release)(&mut self.raw) };
+            self.raw.dma_buf_fd = -1;
+            self.raw._priv = std::ptr::null_mut();
+        }
+    }
+}
+
+fn errno_to_io(what: &str, ret: c_int) -> io::Error {
+    let errno = -ret;
+    if errno == hbb_common::libc::EAGAIN
+        || errno == hbb_common::libc::EBUSY
+        || errno == hbb_common::libc::EINTR
+    {
+        return io::ErrorKind::WouldBlock.into();
+    }
+    io::Error::new(io::ErrorKind::Other, format!("{what} failed: errno {errno}"))
+}
+
+fn validate_desc(desc: &mut drmtap_dmabuf_desc) -> io::Result<()> {
+    let (w, h) = (desc.width, desc.height);
+    if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("drm: refusing a dma-buf descriptor with geometry {w}x{h}"),
+        ));
+    }
+    // Reject, do not clamp, and write the normalized count back so the C reads the count bounded here.
+    let planes = if desc.num_planes == 0 { 1 } else { desc.num_planes };
+    if planes > 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "drm: refusing a dma-buf descriptor with num_planes {} (1..=4)",
+                desc.num_planes
+            ),
+        ));
+    }
+    desc.num_planes = planes;
+    let planes = planes as usize;
+    for p in 0..planes {
+        let extent = (desc.pitches[p] as usize)
+            .checked_mul(h as usize)
+            .and_then(|rows| rows.checked_add(desc.offsets[p] as usize));
+        match extent {
+            Some(end) if end <= MAX_FRAME_BYTES => {}
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "drm: refusing dma-buf plane {p} (offset {} pitch {} over {h} rows -> {other:?}, cap {MAX_FRAME_BYTES})",
+                        desc.offsets[p], desc.pitches[p]
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_nv12_frame(raw: &drmtap_nv12_frame) -> io::Result<()> {
+    let (w, h) = (raw.width, raw.height);
+    if raw.dma_buf_fd < 0 || w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!(
+                "drmtap NV12 convert produced an invalid frame (fd {} {w}x{h})",
+                raw.dma_buf_fd
+            ),
+        ));
+    }
+    let uv_pitch_min = (w + 1) & !1;
+    if raw.format != DRM_FORMAT_NV12
+        || raw.num_planes != 2
+        || raw.pitches[0] < w
+        || raw.pitches[1] < uv_pitch_min
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!(
+                "drmtap NV12 convert produced an unsupported layout (fourcc {:#010x}, planes {}, pitches {:?}, {w}x{h})",
+                raw.format, raw.num_planes, raw.pitches
+            ),
+        ));
+    }
+    Ok(())
+}
 
 /// Unprivileged DRM render-node convert context. !Send/!Sync via the raw ctx pointer: the context
 /// and libdrmtap's thread-local EGL state must be created, used (`convert`) and closed on ONE thread.
@@ -66,45 +207,7 @@ impl RenderConverter {
         desc: &mut drmtap_dmabuf_desc,
         received_fd: RawFd,
     ) -> io::Result<(&[u8], u32, u32, Pixfmt)> {
-        {
-            let (w, h) = (desc.width, desc.height);
-            if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("drm: refusing a dma-buf descriptor with geometry {w}x{h}"),
-                ));
-            }
-            // Reject, do not clamp, and write the normalized count back so the C reads the count bounded here.
-            let planes = if desc.num_planes == 0 { 1 } else { desc.num_planes };
-            if planes > 4 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "drm: refusing a dma-buf descriptor with num_planes {} (1..=4)",
-                        desc.num_planes
-                    ),
-                ));
-            }
-            desc.num_planes = planes;
-            let planes = planes as usize;
-            for p in 0..planes {
-                let extent = (desc.pitches[p] as usize)
-                    .checked_mul(h as usize)
-                    .and_then(|rows| rows.checked_add(desc.offsets[p] as usize));
-                match extent {
-                    Some(end) if end <= MAX_FRAME_BYTES => {}
-                    other => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "drm: refusing dma-buf plane {p} (offset {} pitch {} over {h} rows -> {other:?}, cap {MAX_FRAME_BYTES})",
-                                desc.offsets[p], desc.pitches[p]
-                            ),
-                        ));
-                    }
-                }
-            }
-        }
+        validate_desc(desc)?;
         let convert_dmabuf = self.lib.convert_dmabuf;
         // LOAD-BEARING: the fd the exporter serialized was process-local; -1 means reuse the cached import for `fb_id`.
         desc.dma_buf_fd = received_fd;
@@ -260,6 +363,103 @@ impl RenderConverter {
         // SAFETY: self.ctx is a live context and `rotation` outlives the call.
         let rc = unsafe { f(self.ctx, &mut rotation) };
         super::drm_reader::plane_rotation_answer(rc, rotation)
+    }
+
+    /// Whether the loaded libdrmtap carries the NV12 dma-buf output entry points.
+    pub fn has_dmabuf_output(&self) -> bool {
+        self.lib.nv12.is_some()
+    }
+
+    /// Turns the context's convert entry points into NV12 dma-buf producers. Must be called before
+    /// the first NV12 convert so the EGL context is created with OpenGL ES 3.
+    pub fn set_dmabuf_output(&mut self, enable: bool) -> io::Result<()> {
+        let nv12 = self.lib.nv12.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "drm: libdrmtap has no NV12 dma-buf output",
+            )
+        })?;
+        // SAFETY: self.ctx is a live render context; the flag is a plain c_int.
+        let ret = unsafe { (nv12.enable_output)(self.ctx, enable as c_int) };
+        if ret < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!(
+                    "drmtap_enable_nv12_output({enable}) failed: errno {}",
+                    -ret
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Converts a scanout descriptor into an NV12 dma-buf instead of CPU pixels. Same input checks
+    /// as `convert()`; `-EAGAIN` (all pooled surfaces held) maps to `WouldBlock`.
+    pub fn convert_dmabuf_nv12(
+        &mut self,
+        desc: &mut drmtap_dmabuf_desc,
+        received_fd: RawFd,
+    ) -> io::Result<DmabufFrame> {
+        let nv12 = self.lib.nv12.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "drm: libdrmtap has no NV12 dma-buf output",
+            )
+        })?;
+        let (convert, release) = (nv12.convert_dmabuf, nv12.release);
+        validate_desc(desc)?;
+        // LOAD-BEARING: same fd handover as in `convert()`.
+        desc.dma_buf_fd = received_fd;
+        let mut raw = drmtap_nv12_frame::default();
+        // SAFETY: self.ctx is a live render context; `desc` is validated and `raw` outlives the call.
+        let ret = unsafe { convert(self.ctx, &*desc as *const drmtap_dmabuf_desc, &mut raw) };
+        if ret < 0 {
+            return Err(errno_to_io("drmtap_convert_dmabuf_nv12", ret));
+        }
+        let frame = DmabufFrame { raw, release };
+        validate_nv12_frame(&frame.raw)?;
+        Ok(frame)
+    }
+
+    /// Packet counterpart of `convert_dmabuf_nv12()`; same checks as `convert_packet()`.
+    pub fn convert_packet_nv12(
+        &mut self,
+        bytes: &[u8],
+        fds: &[RawFd],
+    ) -> io::Result<DmabufFrame> {
+        let (convert, release) = match self.lib.nv12.as_ref() {
+            Some(nv12) => (nv12.convert_packet, nv12.release),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "drm: libdrmtap has no NV12 dma-buf output",
+                ))
+            }
+        };
+        if self.lib.packet.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "drm: libdrmtap has no packet API",
+            ));
+        }
+        let mut raw = drmtap_nv12_frame::default();
+        // SAFETY: self.ctx is a live render context; `bytes`/`fds` are only read during the call.
+        let ret = unsafe {
+            convert(
+                self.ctx,
+                bytes.as_ptr(),
+                bytes.len(),
+                fds.as_ptr(),
+                fds.len(),
+                &mut raw,
+            )
+        };
+        if ret < 0 {
+            return Err(errno_to_io("drmtap_convert_packet_nv12", ret));
+        }
+        let frame = DmabufFrame { raw, release };
+        validate_nv12_frame(&frame.raw)?;
+        Ok(frame)
     }
 }
 

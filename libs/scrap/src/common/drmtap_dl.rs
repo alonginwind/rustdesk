@@ -126,6 +126,37 @@ pub struct drmtap_packet {
     pub fds: [c_int; 16],
 }
 
+/// `drmtap_nv12_frame` (local libdrmtap patch): an NV12 dma-buf surface converted on the GPU.
+/// Field order and widths mirror include/drmtap.h exactly.
+#[repr(C)]
+pub struct drmtap_nv12_frame {
+    pub dma_buf_fd: c_int,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub modifier: u64,
+    pub num_planes: u32,
+    pub offsets: [u32; 2],
+    pub pitches: [u32; 2],
+    pub _priv: *mut c_void,
+}
+
+impl Default for drmtap_nv12_frame {
+    fn default() -> Self {
+        Self {
+            dma_buf_fd: -1,
+            width: 0,
+            height: 0,
+            format: 0,
+            modifier: 0,
+            num_planes: 0,
+            offsets: [0; 2],
+            pitches: [0; 2],
+            _priv: std::ptr::null_mut(),
+        }
+    }
+}
+
 // Resolved symbol typedefs.
 
 type FnVersion = unsafe extern "C" fn() -> c_int;
@@ -173,6 +204,29 @@ type FnConvertPacket = unsafe extern "C" fn(
     *mut drmtap_frame_info,
 ) -> c_int;
 type FnAbi = unsafe extern "C" fn(*mut u32, *mut u32);
+type FnEnableNv12 = unsafe extern "C" fn(*mut drmtap_ctx, c_int) -> c_int;
+type FnConvertDmabufNv12 = unsafe extern "C" fn(
+    *mut drmtap_ctx,
+    *const drmtap_dmabuf_desc,
+    *mut drmtap_nv12_frame,
+) -> c_int;
+type FnConvertPacketNv12 = unsafe extern "C" fn(
+    *mut drmtap_ctx,
+    *const u8,
+    usize,
+    *const c_int,
+    usize,
+    *mut drmtap_nv12_frame,
+) -> c_int;
+type FnNv12Release = unsafe extern "C" fn(*mut drmtap_nv12_frame);
+
+/// The optional NV12 dma-buf output entry points of the local libdrmtap patch, all four or none.
+pub struct Nv12Api {
+    pub enable_output: FnEnableNv12,
+    pub convert_dmabuf: FnConvertDmabufNv12,
+    pub convert_packet: FnConvertPacketNv12,
+    pub release: FnNv12Release,
+}
 
 /// The dlopen'd libdrmtap; the `Library` is kept alive for the process lifetime, so the raw fn pointers stay valid.
 pub struct DrmtapLib {
@@ -202,6 +256,9 @@ pub struct DrmtapLib {
     /// Optional: grab, release and convert of libdrmtap 0.6.0, all three or none. Absent means
     /// frames travel as one `drmtap_dmabuf_desc`, as before.
     pub packet: Option<(FnGrabPacket, FnPacketRelease, FnConvertPacket)>,
+    /// Optional: NV12 dma-buf output from the local libdrmtap patch. Absent means frames still
+    /// convert to CPU pixels through the regular entry points.
+    pub nv12: Option<Nv12Api>,
     pub version: (c_int, c_int, c_int),
 }
 
@@ -254,6 +311,7 @@ impl DrmtapLib {
             plane_rotation: Some(plane_rotation),
             crtc_refresh: None,
             packet: None,
+            nv12: None,
             version: (0, 5, 8),
         }
     }
@@ -419,6 +477,18 @@ impl DrmtapLib {
                     *lib.get::<FnConvertPacket>(b"drmtap_convert_packet").ok()?,
                 ))
             })();
+            let nv12 = (|| {
+                Some(Nv12Api {
+                    enable_output: *lib.get::<FnEnableNv12>(b"drmtap_enable_nv12_output").ok()?,
+                    convert_dmabuf: *lib
+                        .get::<FnConvertDmabufNv12>(b"drmtap_convert_dmabuf_nv12")
+                        .ok()?,
+                    convert_packet: *lib
+                        .get::<FnConvertPacketNv12>(b"drmtap_convert_packet_nv12")
+                        .ok()?,
+                    release: *lib.get::<FnNv12Release>(b"drmtap_nv12_release").ok()?,
+                })
+            })();
             // Log the load only now that every required symbol resolved: this fn still returns None on a missing one.
             let loaded_from = real
                 .as_ref()
@@ -496,6 +566,7 @@ impl DrmtapLib {
                 plane_rotation,
                 crtc_refresh,
                 packet,
+                nv12,
                 version: (major, minor, patch),
             })
         }
@@ -520,7 +591,8 @@ pub fn get() -> Option<&'static DrmtapLib> {
 #[cfg(test)]
 mod tests {
     use super::{
-        abi_accepted, drmtap_packet, DRMTAP_ABI_MAJOR, DRMTAP_ABI_MINOR, DRMTAP_MIN_MINOR_PATCH,
+        abi_accepted, drmtap_nv12_frame, drmtap_packet, DRMTAP_ABI_MAJOR, DRMTAP_ABI_MINOR,
+        DRMTAP_MIN_MINOR_PATCH,
     };
 
     #[test]
@@ -535,6 +607,22 @@ mod tests {
         }
         // Accepting 0.6 relies on its frozen `drmtap_packet`: bytes[1024], len, nfds, fds[16].
         assert_eq!(std::mem::size_of::<drmtap_packet>(), 1024 + 4 + 4 + 16 * 4);
+    }
+
+    #[test]
+    fn nv12_frame_layout_matches_c() {
+        // int fd, w, h, format, u64 modifier, num_planes, offsets[2], pitches[2], void *priv
+        // 32-bit targets use a 4-byte pointer and pack the u64 at a 4-byte offset.
+        let expected = if cfg!(target_pointer_width = "64") {
+            56
+        } else {
+            48
+        };
+        assert_eq!(std::mem::size_of::<drmtap_nv12_frame>(), expected);
+        let f = drmtap_nv12_frame::default();
+        assert_eq!(f.dma_buf_fd, -1);
+        assert_eq!(f.num_planes, 0);
+        assert!(f._priv.is_null());
     }
 
     #[test]

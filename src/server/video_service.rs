@@ -692,6 +692,25 @@ fn run(vs: VideoService) -> ResultType<()> {
     };
     #[cfg(feature = "vram")]
     c.set_output_texture(encoder.input_texture());
+    // Zero-copy capture for hardware encoders that import NV12 dma-buf (VAAPI on Linux):
+    // ask the capturer for NV12 dma-buf frames instead of CPU pixels. The capturer refuses
+    // (and we stay on CPU pixels) on X11, rotated displays, or when it cannot render NV12.
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    let mut dmabuf_enabled = if vs.source.is_monitor() && encoder.supports_dmabuf() {
+        let enabled = c.set_dmabuf_output(true);
+        if enabled {
+            log::info!("dma-buf zero-copy capture enabled");
+        }
+        enabled
+    } else {
+        false
+    };
+    // Set while a screenshot has temporarily switched the capturer back to CPU pixels.
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    let mut dmabuf_paused_for_screenshot = false;
+    // A capturer mode change requested while a frame borrows `c`, applied once it is dropped.
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    let mut dmabuf_request: Option<bool> = None;
     #[cfg(target_os = "android")]
     if vs.source.is_monitor() {
         if let Err(e) = check_change_scale(encoder.is_hardware()) {
@@ -817,56 +836,99 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         frame_controller.reset();
 
+        #[cfg(all(target_os = "linux", feature = "drm"))]
+        if dmabuf_enabled && (!encoder.supports_dmabuf() || !c.dmabuf_output_enabled()) {
+            // The encoder gave up on dma-buf import, or the capturer disabled dma-buf output on
+            // its own: stop requesting them so the capturer returns CPU pixels again (the
+            // encoder still takes those).
+            dmabuf_enabled = false;
+            c.set_dmabuf_output(false);
+            log::info!("dma-buf capture failed, falling back to CPU frames");
+        }
+
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
         let res = match c.frame(spf) {
             Ok(frame) => {
                 repeat_encode_counter = 0;
-                if frame.valid() {
+                // While dma-buf capture is off (paused for a screenshot or after a fallback),
+                // dma-buf frames still in flight are stale: drop them until a CPU frame arrives.
+                #[cfg(all(target_os = "linux", feature = "drm"))]
+                let use_frame = frame.valid()
+                    && (dmabuf_enabled || !matches!(&frame, scrap::Frame::Dmabuf(_)));
+                #[cfg(not(all(target_os = "linux", feature = "drm")))]
+                let use_frame = frame.valid();
+                if use_frame {
                     let screenshot_key = (vs.source, display_idx);
                     let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
                     if let Some(mut screenshot) = screenshot {
-                        let restore_vram = screenshot.restore_vram;
-                        let (msg, w, h, data) = match &frame {
-                            scrap::Frame::PixelBuffer(f) => match get_rgba_from_pixelbuf(f) {
-                                Ok(rgba) => ("".to_owned(), f.width(), f.height(), rgba),
-                                Err(e) => {
-                                    let serr = e.to_string();
-                                    log::error!(
-                                        "Failed to convert the pix format into rgba, {}",
-                                        &serr
-                                    );
-                                    (format!("Convert pixfmt: {}", serr), 0, 0, vec![])
+                        #[cfg(all(target_os = "linux", feature = "drm"))]
+                        let dmabuf_frame = matches!(&frame, scrap::Frame::Dmabuf(_));
+                        #[cfg(not(all(target_os = "linux", feature = "drm")))]
+                        let dmabuf_frame = false;
+                        if dmabuf_frame {
+                            // A dma-buf frame has no CPU pixels for the PNG encoder: park the
+                            // request and switch the capturer back to CPU pixels. The next
+                            // PixelBuffer frame completes the screenshot and restores dma-buf.
+                            #[cfg(all(target_os = "linux", feature = "drm"))]
+                            if dmabuf_enabled {
+                                dmabuf_enabled = false;
+                                dmabuf_paused_for_screenshot = true;
+                                dmabuf_request = Some(false);
+                            }
+                            SCREENSHOTS.lock().unwrap().insert(screenshot_key, screenshot);
+                        } else {
+                            let restore_vram = screenshot.restore_vram;
+                            let (msg, w, h, data) = match &frame {
+                                scrap::Frame::PixelBuffer(f) => match get_rgba_from_pixelbuf(f) {
+                                    Ok(rgba) => ("".to_owned(), f.width(), f.height(), rgba),
+                                    Err(e) => {
+                                        let serr = e.to_string();
+                                        log::error!(
+                                            "Failed to convert the pix format into rgba, {}",
+                                            &serr
+                                        );
+                                        (format!("Convert pixfmt: {}", serr), 0, 0, vec![])
+                                    }
+                                },
+                                scrap::Frame::Texture(_) => {
+                                    if restore_vram {
+                                        // Already set one time, just ignore to break infinite loop.
+                                        // Though it's unreachable, this branch is kept to avoid infinite loop.
+                                        (
+                                            "Please change codec and try again.".to_owned(),
+                                            0,
+                                            0,
+                                            vec![],
+                                        )
+                                    } else {
+                                        #[cfg(all(windows, feature = "vram"))]
+                                        VRamEncoder::set_not_use(sp.name(), true);
+                                        screenshot.restore_vram = true;
+                                        SCREENSHOTS
+                                            .lock()
+                                            .unwrap()
+                                            .insert(screenshot_key, screenshot);
+                                        _raii.try_vram = false;
+                                        bail!("SWITCH");
+                                    }
                                 }
-                            },
-                            scrap::Frame::Texture(_) => {
-                                if restore_vram {
-                                    // Already set one time, just ignore to break infinite loop.
-                                    // Though it's unreachable, this branch is kept to avoid infinite loop.
-                                    (
-                                        "Please change codec and try again.".to_owned(),
-                                        0,
-                                        0,
-                                        vec![],
-                                    )
-                                } else {
-                                    #[cfg(all(windows, feature = "vram"))]
-                                    VRamEncoder::set_not_use(sp.name(), true);
-                                    screenshot.restore_vram = true;
-                                    SCREENSHOTS
-                                        .lock()
-                                        .unwrap()
-                                        .insert(screenshot_key, screenshot);
-                                    _raii.try_vram = false;
-                                    bail!("SWITCH");
+                                #[cfg(all(target_os = "linux", feature = "drm"))]
+                                scrap::Frame::Dmabuf(_) => unreachable!(),
+                            };
+                            std::thread::spawn(move || {
+                                handle_screenshot(screenshot, msg, w, h, data);
+                            });
+                            if restore_vram {
+                                bail!("SWITCH");
+                            }
+                            #[cfg(all(target_os = "linux", feature = "drm"))]
+                            if dmabuf_paused_for_screenshot {
+                                dmabuf_paused_for_screenshot = false;
+                                if encoder.supports_dmabuf() {
+                                    dmabuf_request = Some(true);
                                 }
                             }
-                        };
-                        std::thread::spawn(move || {
-                            handle_screenshot(screenshot, msg, w, h, data);
-                        });
-                        if restore_vram {
-                            bail!("SWITCH");
                         }
                     }
 
@@ -901,6 +963,20 @@ fn run(vs: VideoService) -> ResultType<()> {
             }
             Err(err) => Err(err),
         };
+
+        #[cfg(all(target_os = "linux", feature = "drm"))]
+        if let Some(enable) = dmabuf_request.take() {
+            if enable {
+                if encoder.supports_dmabuf() {
+                    dmabuf_enabled = c.set_dmabuf_output(true);
+                    if dmabuf_enabled {
+                        log::info!("dma-buf capture restored after screenshot");
+                    }
+                }
+            } else {
+                c.set_dmabuf_output(false);
+            }
+        }
 
         match res {
             Err(ref e) if e.kind() == WouldBlock => {
@@ -1334,6 +1410,8 @@ fn handle_one_frame(
 
     let mut send_conn_ids: HashSet<i32> = Default::default();
     let mut vpx_no_output = false;
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    let is_dmabuf = frame.is_dmabuf();
     let first = *first_frame;
     *first_frame = false;
     match encoder.encode_to_message(frame, ms) {
@@ -1351,6 +1429,17 @@ fn handle_one_frame(
             send_conn_ids = sp.send_video_frame(msg);
         }
         Err(e) => {
+            #[cfg(all(target_os = "linux", feature = "drm"))]
+            if is_dmabuf {
+                // A failed dma-buf import must not count towards disabling the hardware encoder:
+                // HwRamEncoder reports supports_dmabuf() == false, and the caller disables
+                // dma-buf capture so the next CPU frame is encoded normally.
+                log::warn!("dma-buf encode failed: {e:?}");
+                return Ok(static_refresh::FrameEncodeResult {
+                    send_conn_ids,
+                    vpx_no_output,
+                });
+            }
             vpx_no_output = e.is::<scrap::VpxNoOutput>();
             *encode_fail_counter += 1;
             // Encoding errors are not frequent except on Android

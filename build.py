@@ -404,7 +404,7 @@ def _prebuilt_dir_is_the_pinned_checkout(prebuilt_dir):
         inside = os.path.commonpath([os.path.abspath(prebuilt_dir), src]) == src
     except ValueError:
         return False
-    if not inside or not os.path.isdir(os.path.join(src, '.git')):
+    if not inside or not os.path.exists(os.path.join(src, '.git')):
         return False
     try:
         head = subprocess.check_output(['git', '-C', src, 'rev-parse', 'HEAD']).decode().strip()
@@ -461,6 +461,35 @@ def _single_real_so(paths, where):
     return real[0]
 
 
+def _ensure_libdrmtap_local_patch(src):
+    # RustDesk extensions to libdrmtap (NV12 DMA-BUF output) live as a patch on top of the
+    # pinned upstream commit, applied idempotently to the third_party checkout. The checkout
+    # stays at LIBDRMTAP_SHA (verified above), so a fresh fetch is patched here and a reused
+    # checkout is checked against the patch to catch a stale/edited copy.
+    patch = os.path.join(REPO_ROOT, '.github', 'patches', 'libdrmtap_nv12.diff')
+    if not os.path.isfile(patch):
+        raise Exception(f'missing libdrmtap patch: {patch}')
+    if not os.path.exists(os.path.join(src, '.git')):
+        # A non-git tree placed here on purpose (unreleased local libdrmtap source) is used
+        # as-is; there is nothing to apply the pin patch to.
+        return
+    marker = os.path.join(src, 'include', 'drmtap.h')
+    applied = False
+    if os.path.isfile(marker):
+        with open(marker, encoding='utf-8') as fh:
+            applied = 'drmtap_enable_nv12_output' in fh.read()
+    if not applied:
+        system2(f'git -C "{src}" apply --whitespace=nowarn "{os.path.abspath(patch)}"')
+        return
+    check = subprocess.run(
+        ['git', '-C', src, 'apply', '--reverse', '--check', os.path.abspath(patch)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if check.returncode != 0:
+        raise Exception(
+            f'libdrmtap at {src} carries a local modified copy that does not match {patch} '
+            f'(stale or hand-edited checkout; remove {src} and re-run to re-fetch the pin)')
+
+
 def build_libdrmtap_so():
     # Build libdrmtap.so from the rustdesk-org fork, fetched at the pinned LIBDRMTAP_SHA. The
     # pivot dlopen-s this .so in-process in the root service (which already holds
@@ -505,7 +534,7 @@ def build_libdrmtap_so():
     # different pin, which is what a bump leaves behind. Reject and remove it so the next run re-fetches
     # cleanly. A NON-git tree placed here on purpose (a developer building unreleased local libdrmtap
     # source) has nothing to verify and is used as-is.
-    if os.path.isdir(os.path.join(src, '.git')):
+    if os.path.exists(os.path.join(src, '.git')):
         got_sha = subprocess.check_output(
             ['git', '-C', src, 'rev-parse', 'HEAD']).decode().strip()
         if got_sha != LIBDRMTAP_SHA:
@@ -513,6 +542,7 @@ def build_libdrmtap_so():
             raise Exception(
                 f'libdrmtap at {src} is {got_sha}, expected {LIBDRMTAP_SHA} '
                 f'(stale checkout from a different pin; removed, re-run to re-fetch)')
+    _ensure_libdrmtap_local_patch(src)
     build_dir = os.path.join(src, 'build-pkg')
     # Configure a fresh dir, or RE-configure one an earlier build left behind. Without the second
     # branch a build-pkg created before this option was added keeps its old configuration, meson

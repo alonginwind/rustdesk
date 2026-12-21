@@ -221,6 +221,9 @@ impl<'a> StaticRefresh<'a> {
         {
             return Ok(());
         }
+        // With NV12 dma-buf (zero-copy) capture no CPU YUV is produced, so `yuv` stays empty and
+        // there is nothing to repeat here; the DRM capturer re-delivers a dma-buf frame once a
+        // second for a still screen (UNCHANGED_VERIFY_EVERY), which keeps the stream refreshed.
         let frame = if yuv.is_empty() {
             None
         } else {

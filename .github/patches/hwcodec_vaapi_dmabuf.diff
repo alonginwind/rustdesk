@@ -1,0 +1,422 @@
+diff --git a/build.rs b/build.rs
+index e8e6b97..c3b7eca 100644
+--- a/build.rs
++++ b/build.rs
+@@ -178,7 +178,8 @@ mod ffmpeg {
+         let dyn_libs: Vec<&str> = if target_os == "windows" {
+             ["User32", "bcrypt", "ole32", "advapi32"].to_vec()
+         } else if target_os == "linux" {
+-            let mut v = ["drm", "X11", "stdc++"].to_vec();
++            // dlopen() of libva.so.2 in the VAAPI dma-buf import path.
++            let mut v = ["drm", "X11", "stdc++", "dl"].to_vec();
+             if target_arch == "x86_64" {
+                 v.push("z");
+             }
+diff --git a/cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp b/cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp
+--- a/cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp
++++ b/cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp
+@@ -2,6 +2,7 @@
+ 
+ extern "C" {
+ #include <libavcodec/avcodec.h>
++#include <libavutil/hwcontext.h>
+ #include <libavutil/imgutils.h>
+ #include <libavutil/log.h>
+ #include <libavutil/opt.h>
+@@ -14,6 +15,20 @@
+ 
+ #include "common.h"
+ 
++// Mirrors FfmpegRamDmabuf in ffmpeg_ram_ffi.h, which cannot be included here:
++// its extern "C" prototypes use void* and the definitions below use concrete
++// C++ types, so they only coexist through this matching struct declaration.
++typedef struct FfmpegRamDmabuf {
++  int fd;
++  int width;
++  int height;
++  uint32_t format;
++  uint64_t modifier;
++  uint32_t num_planes;
++  uint32_t offsets[2];
++  uint32_t pitches[2];
++} FfmpegRamDmabuf;
++
+ #define LOG_MODULE "FFMPEG_RAM_ENC"
+ #include <log.h>
+ #include <util.h>
+@@ -21,6 +36,136 @@
+ #include "win.h"
+ #endif
+ 
++#if defined(__linux__) && !defined(__ANDROID__)
++#define FFMPEG_RAM_VADRM_PRIME 1
++#include <dlfcn.h>
++#include <stddef.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++namespace {
++// Minimal mirrors of the libva ABI used to import a dma-buf as a VA surface.
++// va/va.h is not a build dependency, so only the stable structs and constants
++// needed here are declared, with their layout checked at compile time.
++struct VaGenericValue {
++  int32_t type;
++  union {
++    int32_t i;
++    float f;
++    void *p;
++    void (*fn)(void);
++  } value;
++};
++static_assert(sizeof(VaGenericValue) == 16, "VAGenericValue layout mismatch");
++
++struct VaSurfaceAttrib {
++  int32_t type;
++  uint32_t flags;
++  VaGenericValue value;
++};
++static_assert(sizeof(VaSurfaceAttrib) == 24, "VASurfaceAttrib layout mismatch");
++static_assert(offsetof(VaSurfaceAttrib, value) == 8,
++              "VASurfaceAttrib layout mismatch");
++
++struct VaDrmPrimeSurfaceDescriptor {
++  uint32_t fourcc;
++  uint32_t width;
++  uint32_t height;
++  uint32_t num_objects;
++  struct {
++    int32_t fd;
++    uint32_t size;
++    uint64_t drm_format_modifier;
++  } objects[4];
++  uint32_t num_layers;
++  struct {
++    uint32_t drm_format;
++    uint32_t num_planes;
++    uint32_t object_index[4];
++    uint32_t offset[4];
++    uint32_t pitch[4];
++  } layers[4];
++};
++static_assert(sizeof(((VaDrmPrimeSurfaceDescriptor *)0)->objects[0]) == 16,
++              "VADRMPRIMESurfaceDescriptor object layout mismatch");
++static_assert(sizeof(((VaDrmPrimeSurfaceDescriptor *)0)->layers[0]) == 56,
++              "VADRMPRIMESurfaceDescriptor layer layout mismatch");
++static_assert(offsetof(VaDrmPrimeSurfaceDescriptor, num_layers) == 80,
++              "VADRMPRIMESurfaceDescriptor layout mismatch");
++
++const int32_t kVaSurfaceAttribMemoryType = 6;
++const int32_t kVaSurfaceAttribExternalBufferDescriptor = 7;
++const uint32_t kVaSurfaceAttribSettable = 0x00000002;
++const int32_t kVaGenericValueTypeInteger = 1;
++const int32_t kVaGenericValueTypePointer = 3;
++const int32_t kVaSurfaceAttribMemTypeDrmPrime2 = 0x40000000;
++const unsigned int kVaRtFormatYuv420 = 0x00000001;
++const uint32_t kVaFourccNv12 = 0x3231564E;  // 'N','V','1','2'
++const uint32_t kDrmFormatR8 = 0x20203852;   // 'R','8',' ',' '
++const uint32_t kDrmFormatGr88 = 0x38385247; // 'G','R','8','8'
++
++typedef int (*VaCreateSurfacesFn)(void *dpy, unsigned int format,
++                                  unsigned int width, unsigned int height,
++                                  uint32_t *surfaces, unsigned int num_surfaces,
++                                  VaSurfaceAttrib *attrib_list,
++                                  unsigned int num_attribs);
++typedef int (*VaDestroySurfacesFn)(void *dpy, uint32_t *surfaces,
++                                   int num_surfaces);
++
++// Resolved once from libva.so.2 and never dlclosed: the VADisplay owned by
++// FFmpeg stays bound to that library instance for the encoder's lifetime.
++class VaSurfaceApi {
++public:
++  VaSurfaceApi() {
++    void *lib = dlopen("libva.so.2", RTLD_LAZY | RTLD_LOCAL);
++    if (!lib) {
++      LOG_ERROR(std::string("dlopen libva.so.2 failed: ") + dlerror());
++      return;
++    }
++    create_surfaces = (VaCreateSurfacesFn)dlsym(lib, "vaCreateSurfaces");
++    destroy_surfaces = (VaDestroySurfacesFn)dlsym(lib, "vaDestroySurfaces");
++    if (!create_surfaces || !destroy_surfaces) {
++      LOG_ERROR("libva.so.2 lacks vaCreateSurfaces/vaDestroySurfaces");
++      create_surfaces = NULL;
++      destroy_surfaces = NULL;
++    }
++  }
++
++  VaCreateSurfacesFn create_surfaces = NULL;
++  VaDestroySurfacesFn destroy_surfaces = NULL;
++};
++
++const VaSurfaceApi &va_surface_api() {
++  static const VaSurfaceApi api;
++  return api;
++}
++
++// Owns an imported VA surface through the AVBuffer attached to the encoder
++// input frame. FFmpeg releases VAAPI surfaces from the buffer free callback,
++// which runs once the encoder no longer holds the frame.
++struct VaSurfaceBuffer {
++  void *dpy;
++  VaDestroySurfacesFn destroy_surfaces;
++  AVBufferRef *device_ref;
++};
++
++void va_surface_buffer_free(void *opaque, uint8_t *data) {
++  VaSurfaceBuffer *buf = (VaSurfaceBuffer *)opaque;
++  if (!buf) {
++    return;
++  }
++  uint32_t surface_id = (uint32_t)(uintptr_t)data;
++  if (buf->destroy_surfaces) {
++    buf->destroy_surfaces(buf->dpy, &surface_id, 1);
++  }
++  if (buf->device_ref) {
++    av_buffer_unref(&buf->device_ref);
++  }
++  delete buf;
++}
++} // namespace
++#endif
++
+ static int calculate_offset_length(int pix_fmt, int height, const int *linesize,
+                                    int *offset, int *length) {
+   switch (pix_fmt) {
+@@ -308,6 +453,149 @@
+     return do_encode(tmp_frame, obj, ms);
+   }
+ 
++  int encode_dmabuf(const FfmpegRamDmabuf *desc, const void *obj, int64_t ms) {
++#ifndef FFMPEG_RAM_VADRM_PRIME
++    (void)desc;
++    (void)obj;
++    (void)ms;
++    LOG_ERROR("ffmpeg_ram_encode_dmabuf is only supported on Linux");
++    return -1;
++#else
++    if (!desc || !c_ || hw_device_type_ != AV_HWDEVICE_TYPE_VAAPI) {
++      LOG_ERROR("ffmpeg_ram_encode_dmabuf requires a VAAPI encoder");
++      return -1;
++    }
++    if (desc->fd < 0 || desc->width != width_ || desc->height != height_ ||
++        desc->num_planes != 2 || desc->format != kVaFourccNv12 ||
++        pixfmt_ != AV_PIX_FMT_NV12) {
++      LOG_ERROR("ffmpeg_ram_encode_dmabuf: unsupported frame");
++      return -1;
++    }
++    AVHWDeviceContext *dev =
++        hw_device_ctx_ ? (AVHWDeviceContext *)hw_device_ctx_->data : NULL;
++    // AVVAAPIDeviceContext keeps the VADisplay as its first field; reading the
++    // pointer here avoids including hwcontext_vaapi.h (which needs va/va.h).
++    void *dpy = (dev && dev->hwctx) ? *(void **)dev->hwctx : NULL;
++    const VaSurfaceApi &va = va_surface_api();
++    if (!dpy || !va.create_surfaces || !va.destroy_surfaces) {
++      LOG_ERROR("ffmpeg_ram_encode_dmabuf: VAAPI display unavailable");
++      return -1;
++    }
++    int64_t obj_size = lseek(desc->fd, 0, SEEK_END);
++    if (obj_size <= 0) {
++      struct stat st;
++      if (fstat(desc->fd, &st) == 0) {
++        obj_size = st.st_size;
++      }
++    }
++    if (obj_size <= 0) {
++      // Some kernels do not report a size for dma-buf files; the exported
++      // planes bound the object, and the exporter guarantees they fit.
++      int64_t y_end = (int64_t)desc->offsets[0] +
++                      (int64_t)desc->pitches[0] * desc->height;
++      int64_t uv_end = (int64_t)desc->offsets[1] +
++                       (int64_t)desc->pitches[1] * ((desc->height + 1) / 2);
++      obj_size = y_end > uv_end ? y_end : uv_end;
++    }
++    if (obj_size <= 0 || obj_size > UINT32_MAX) {
++      LOG_ERROR("ffmpeg_ram_encode_dmabuf: invalid dma-buf size");
++      return -1;
++    }
++
++    VaDrmPrimeSurfaceDescriptor surface_desc;
++    memset(&surface_desc, 0, sizeof(surface_desc));
++    surface_desc.fourcc = kVaFourccNv12;
++    surface_desc.width = width_;
++    surface_desc.height = height_;
++    surface_desc.num_objects = 1;
++    surface_desc.objects[0].fd = desc->fd;
++    surface_desc.objects[0].size = (uint32_t)obj_size;
++    surface_desc.objects[0].drm_format_modifier = desc->modifier;
++    surface_desc.num_layers = 2;
++    // Y is R8 and the interleaved UV plane is GR88; offsets and pitches come
++    // from the exporter and both planes live in the single object above.
++    surface_desc.layers[0].drm_format = kDrmFormatR8;
++    surface_desc.layers[0].num_planes = 1;
++    surface_desc.layers[0].object_index[0] = 0;
++    surface_desc.layers[0].offset[0] = desc->offsets[0];
++    surface_desc.layers[0].pitch[0] = desc->pitches[0];
++    surface_desc.layers[1].drm_format = kDrmFormatGr88;
++    surface_desc.layers[1].num_planes = 1;
++    surface_desc.layers[1].object_index[0] = 0;
++    surface_desc.layers[1].offset[0] = desc->offsets[1];
++    surface_desc.layers[1].pitch[0] = desc->pitches[1];
++
++    VaSurfaceAttrib attrs[2];
++    memset(attrs, 0, sizeof(attrs));
++    attrs[0].type = kVaSurfaceAttribMemoryType;
++    attrs[0].flags = kVaSurfaceAttribSettable;
++    attrs[0].value.type = kVaGenericValueTypeInteger;
++    attrs[0].value.value.i = kVaSurfaceAttribMemTypeDrmPrime2;
++    attrs[1].type = kVaSurfaceAttribExternalBufferDescriptor;
++    attrs[1].flags = kVaSurfaceAttribSettable;
++    attrs[1].value.type = kVaGenericValueTypePointer;
++    attrs[1].value.value.p = &surface_desc;
++
++    uint32_t surface_id = 0;
++    int status = va.create_surfaces(dpy, kVaRtFormatYuv420, width_, height_,
++                                    &surface_id, 1, attrs, 2);
++    if (status != 0) {
++      LOG_ERROR(std::string("vaCreateSurfaces(DRM_PRIME_2) failed, status = ") +
++                std::to_string(status));
++      return -1;
++    }
++
++    AVBufferRef *device_ref = av_buffer_ref(hw_device_ctx_);
++    VaSurfaceBuffer *surface_owner =
++        device_ref ? new VaSurfaceBuffer{dpy, va.destroy_surfaces, device_ref}
++                   : NULL;
++    AVBufferRef *surface_buf =
++        surface_owner
++            ? av_buffer_create((uint8_t *)(uintptr_t)surface_id,
++                               sizeof(surface_id), va_surface_buffer_free,
++                               surface_owner, AV_BUFFER_FLAG_READONLY)
++            : NULL;
++    if (!surface_buf) {
++      if (surface_owner) {
++        va.destroy_surfaces(dpy, &surface_id, 1);
++        av_buffer_unref(&surface_owner->device_ref);
++        delete surface_owner;
++      } else {
++        va.destroy_surfaces(dpy, &surface_id, 1);
++      }
++      LOG_ERROR("av_buffer_create failed");
++      return -1;
++    }
++
++    AVFrame *frame = av_frame_alloc();
++    if (!frame) {
++      av_buffer_unref(&surface_buf);
++      LOG_ERROR("av_frame_alloc failed");
++      return -1;
++    }
++    frame->format = AV_PIX_FMT_VAAPI;
++    frame->width = width_;
++    frame->height = height_;
++    frame->hw_frames_ctx = av_buffer_ref(c_->hw_frames_ctx);
++    if (!frame->hw_frames_ctx) {
++      av_frame_free(&frame);
++      av_buffer_unref(&surface_buf);
++      LOG_ERROR("av_buffer_ref failed");
++      return -1;
++    }
++    // av_frame_ref() in avcodec_send_frame() copies a hw frame through buf[];
++    // without buf[0] it falls back to allocating a software buffer for
++    // AV_PIX_FMT_VAAPI and fails with EINVAL.
++    frame->buf[0] = surface_buf;
++    frame->data[3] = surface_buf->data;
++    int ret = do_encode(frame, obj, ms);
++    // The encoder can still hold the frame for delayed output; the surface is
++    // released by va_surface_buffer_free() when its last reference drops.
++    av_frame_free(&frame);
++    return ret;
++#endif
++  }
++
+   void free_encoder() {
+     if (pkt_)
+       av_packet_free(&pkt_);
+@@ -465,6 +753,20 @@
+   }
+   return -1;
+ }
++
++extern "C" int ffmpeg_ram_encode_dmabuf(FFmpegRamEncoder *encoder,
++                                         const FfmpegRamDmabuf *desc,
++                                         const void *obj, int64_t ms) {
++  try {
++    return encoder->encode_dmabuf(desc, obj, ms);
++  } catch (const std::exception &e) {
++    LOG_ERROR(std::string("ffmpeg_ram_encode_dmabuf failed, ") +
++              std::string(e.what()));
++  } catch (...) {
++    LOG_ERROR("ffmpeg_ram_encode_dmabuf: unknown exception");
++  }
++  return -1;
++}
+ 
+ extern "C" void ffmpeg_ram_free_encoder(FFmpegRamEncoder *encoder) {
+   try {
+diff --git a/cpp/ffmpeg_ram/ffmpeg_ram_ffi.h b/cpp/ffmpeg_ram/ffmpeg_ram_ffi.h
+index b1057b2..f537141 100644
+--- a/cpp/ffmpeg_ram/ffmpeg_ram_ffi.h
++++ b/cpp/ffmpeg_ram/ffmpeg_ram_ffi.h
+@@ -31,4 +31,19 @@ int ffmpeg_ram_get_linesize_offset_length(int pix_fmt, int width, int height,
+                                           int *length);
+ int ffmpeg_ram_set_bitrate(void *encoder, int kbs);
+ 
++// Plain view of an NV12 dma-buf to encode without uploading pixel data.
++typedef struct FfmpegRamDmabuf {
++  int fd;
++  int width;
++  int height;
++  uint32_t format;
++  uint64_t modifier;
++  uint32_t num_planes;
++  uint32_t offsets[2];
++  uint32_t pitches[2];
++} FfmpegRamDmabuf;
++
++int ffmpeg_ram_encode_dmabuf(void *encoder, const FfmpegRamDmabuf *desc,
++                             const void *obj, int64_t ms);
++
+ #endif // FFMPEG_RAM_FFI_H
+\ No newline at end of file
+diff --git a/src/ffmpeg_ram/encode.rs b/src/ffmpeg_ram/encode.rs
+index 526905b..1c951a1 100644
+--- a/src/ffmpeg_ram/encode.rs
++++ b/src/ffmpeg_ram/encode.rs
+@@ -5,8 +5,9 @@ use crate::{
+     },
+     ffmpeg::{init_av_log, AVPixelFormat},
+     ffmpeg_ram::{
+-        ffmpeg_linesize_offset_length, ffmpeg_ram_encode, ffmpeg_ram_free_encoder,
+-        ffmpeg_ram_new_encoder, ffmpeg_ram_set_bitrate, CodecInfo, AV_NUM_DATA_POINTERS,
++        ffmpeg_linesize_offset_length, ffmpeg_ram_encode, ffmpeg_ram_encode_dmabuf,
++        ffmpeg_ram_free_encoder, ffmpeg_ram_new_encoder, ffmpeg_ram_set_bitrate, CodecInfo,
++        FfmpegRamDmabuf, AV_NUM_DATA_POINTERS,
+     },
+ };
+ use log::trace;
+@@ -130,6 +131,26 @@ impl Encoder {
+         }
+     }
+ 
++    pub fn encode_dmabuf(
++        &mut self,
++        desc: &FfmpegRamDmabuf,
++        ms: i64,
++    ) -> Result<&mut Vec<EncodeFrame>, i32> {
++        unsafe {
++            (&mut *self.frames).clear();
++            let result = ffmpeg_ram_encode_dmabuf(
++                self.codec,
++                desc,
++                self.frames as *const _ as *const c_void,
++                ms,
++            );
++            if result != 0 {
++                return Err(result);
++            }
++            Ok(&mut *self.frames)
++        }
++    }
++
+     extern "C" fn callback(data: *const u8, size: c_int, pts: i64, key: i32, obj: *const c_void) {
+         unsafe {
+             let frames = &mut *(obj as *mut Vec<EncodeFrame>);

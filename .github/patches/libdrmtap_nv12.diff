@@ -1,0 +1,1417 @@
+diff --git a/include/drmtap.h b/include/drmtap.h
+index f6ba1c0..5534232 100644
+--- a/include/drmtap.h
++++ b/include/drmtap.h
+@@ -848,6 +848,103 @@ void drmtap_packet_release(drmtap_packet *pkt);
+ int drmtap_convert_packet(drmtap_ctx *ctx, const void *bytes, size_t len,
+                           const int *fds, size_t nfds, drmtap_frame_info *frame);
+ 
++/* ========================================================================= */
++/* NV12 DMA-BUF output (optional, Linux VA-API / EGL)                        */
++/* ========================================================================= */
++/*
++ * Instead of reading the converted frame back to CPU memory as XRGB8888, a
++ * convert can render the frame straight into the two planes of an NV12
++ * DMA-BUF owned by a VAAPI surface, which an encoder can import with
++ * VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 without a copy.
++ *
++ * Flow:
++ *   drmtap_enable_nv12_output(ctx, 1);
++ *   drmtap_convert_dmabuf_nv12(ctx, &desc, &nv12);
++ *   ... encode from nv12.dma_buf_fd ...
++ *   drmtap_nv12_release(&nv12);
++ *
++ * The NV12 path needs the EGL backend with an OpenGL ES 3 context and libva
++ * (both loaded lazily, never DT_NEEDED). When it is unavailable or fails, the
++ * call returns a negative errno and the caller can fall back to the regular
++ * convert; no CPU readback happens on a failed NV12 convert.
++ *
++ * Threading: released frames are returned to a per-context VAAPI surface pool;
++ * drmtap_nv12_release() may be called from any thread, with or without ctx.
++ * A pool with all surfaces in use fails the convert with -EAGAIN. */
++
++/** NV12 DMA-BUF frame produced by the NV12 convert entry points. */
++typedef struct {
++    /** Exported DMA-BUF fd. Valid until drmtap_nv12_release() closes it. */
++    int dma_buf_fd;
++    uint32_t width;         /**< Luma width in pixels */
++    uint32_t height;        /**< Luma height in pixels */
++    uint32_t format;        /**< DRM fourcc: DRM_FORMAT_NV12 */
++    uint64_t modifier;      /**< Buffer modifier shared by both planes */
++    uint32_t num_planes;    /**< 2 (Y, then interleaved UV) */
++    uint32_t offsets[2];    /**< Byte offset of the Y and UV planes */
++    uint32_t pitches[2];    /**< Row pitch in bytes of the Y and UV planes */
++    void *_priv;            /**< Internal - do not touch */
++} drmtap_nv12_frame;
++
++/**
++ * @brief Enable or disable NV12 DMA-BUF output on a context.
++ *
++ * Enable before the first NV12 convert so the thread's EGL context is created
++ * with OpenGL ES 3. Disabling releases the context's VAAPI pool; frames that
++ * are still held keep the underlying surfaces alive until released.
++ *
++ * @param ctx    Context from drmtap_open_render() (or any context with EGL)
++ * @param enable Non-zero to enable
++ * @return 0 on success, negative errno on error
++ */
++int drmtap_enable_nv12_output(drmtap_ctx *ctx, int enable);
++
++/**
++ * @brief Convert a DMA-BUF descriptor into an NV12 DMA-BUF (no CPU readback).
++ *
++ * Takes the same descriptor and performs the same validation as
++ * drmtap_convert_dmabuf(); on success @p frame describes a dma-buf whose Y
++ * and interleaved UV planes hold the converted frame in BT.601 limited range.
++ * The caller owns the frame and must pass it to drmtap_nv12_release().
++ *
++ * @param ctx   Context with NV12 output enabled
++ * @param desc  Input frame descriptor (same as drmtap_convert_dmabuf)
++ * @param frame Output NV12 frame
++ * @return 0 on success, negative errno on error
++ * @retval -ENOTSUP NV12 output disabled or EGL/ES3/libva unavailable
++ * @retval -EAGAIN All pooled surfaces are still held by unreleased frames
++ */
++int drmtap_convert_dmabuf_nv12(drmtap_ctx *ctx, const drmtap_dmabuf_desc *desc,
++                               drmtap_nv12_frame *frame);
++
++/**
++ * @brief Convert a packet into an NV12 DMA-BUF (no CPU readback).
++ *
++ * The packet counterpart of drmtap_convert_dmabuf_nv12(): same packet
++ * validation and layer composition as drmtap_convert_packet(), but the result
++ * is an NV12 DMA-BUF. The caller owns the frame and must pass it to
++ * drmtap_nv12_release().
++ *
++ * @param ctx   Context with NV12 output enabled
++ * @param bytes Packet bytes as received
++ * @param len   Their length
++ * @param fds   The fds received with them, in order
++ * @param nfds  How many
++ * @param frame Output NV12 frame
++ * @return 0 on success, negative errno on error
++ */
++int drmtap_convert_packet_nv12(drmtap_ctx *ctx, const void *bytes, size_t len,
++                               const int *fds, size_t nfds,
++                               drmtap_nv12_frame *frame);
++
++/**
++ * @brief Release an NV12 DMA-BUF frame. Safe on NULL or an already-released frame.
++ *
++ * Closes frame->dma_buf_fd and returns the VAAPI surface to its pool. May be
++ * called from any thread, including after the context was closed.
++ */
++void drmtap_nv12_release(drmtap_nv12_frame *frame);
++
+ /* ========================================================================= */
+ /* Cursor Capture                                                            */
+ /* ========================================================================= */
+diff --git a/libdrmtap.map b/libdrmtap.map
+index 75da9d1..5c16c15 100644
+--- a/libdrmtap.map
++++ b/libdrmtap.map
+@@ -27,6 +27,10 @@
+         drmtap_grab_mapped_fast;
+         drmtap_grab_desc;
+         drmtap_convert_dmabuf;
++        drmtap_enable_nv12_output;
++        drmtap_convert_dmabuf_nv12;
++        drmtap_convert_packet_nv12;
++        drmtap_nv12_release;
+         drmtap_grab_packet;
+         drmtap_packet_release;
+         drmtap_convert_packet;
+diff --git a/meson.build b/meson.build
+index d5df75e..53d9eb0 100644
+--- a/meson.build
++++ b/meson.build
+@@ -79,6 +79,7 @@ lib_sources = files(
+     'src/drm_enumerate.c',
+     'src/drm_grab.c',
+     'src/pixel_convert.c',
++    'src/va_nv12.c',
+ )
+ 
+ lib_deps = [libdrm_dep, threads_dep, m_dep]
+diff --git a/src/drm_grab.c b/src/drm_grab.c
+index ef93254..e55e23f 100644
+--- a/src/drm_grab.c
++++ b/src/drm_grab.c
+@@ -1338,8 +1338,28 @@ static int compose_layers(drmtap_ctx *ctx, const drmtap_layer_set *s,
+     void *out = NULL;
+     size_t sz = 0;
+     int ret = -ENOTSUP;
++    if (ctx->nv12_requested && !drmtap_gpu_egl_available(ctx)) {
++        drmtap_set_error(ctx, "nv12: EGL backend unavailable for composition");
++        return -ENOTSUP;
++    }
+     if (drmtap_gpu_egl_available(ctx)) {
+         ret = drmtap_gpu_egl_compose(ctx, s, &out, &sz);
++        if (ctx->nv12_requested) {
++            /* NV12 output has no CPU fallback (see drmtap_convert_dmabuf_impl). */
++            if (ret == 0) {
++                if (ctx->nv12_result_valid) {
++                    memset(frame, 0, sizeof(*frame));
++                    frame->dma_buf_fd = -1;
++                    frame->width = s->crtc_w;
++                    frame->height = s->crtc_h;
++                    frame->format = DRM_FORMAT_NV12;
++                    return 0;
++                }
++                drmtap_set_error(ctx, "nv12: EGL compose produced no NV12 frame");
++                return -EIO;
++            }
++            return ret;
++        }
+         if (ret == -ENOSPC) {
+             return ret;
+         }
+@@ -3713,24 +3733,48 @@ static int drmtap_convert_dmabuf_impl(drmtap_ctx *ctx, const drmtap_dmabuf_desc
+     /* GPU path first: EGL imports the fd (or reuses the fb_id-cached import)
+      * and hands back linear XRGB8888 — one hop covers every vendor tiling,
+      * the 10/16-bit reductions and the HDR tone-map. */
+-    if (drmtap_gpu_egl_available(ctx)) {
+-        void *egl_data = NULL;
+-        size_t egl_size = 0;
+-        ret = drmtap_gpu_egl_convert(ctx, desc->dma_buf_fd,
+-                                     desc->width, desc->height,
+-                                     desc->pitches[0], desc->format,
+-                                     desc->modifier, desc->fb_id,
+-                                     &egl_data, &egl_size);
+-        if (ret == 0 && egl_data) {
+-            frame->data = egl_data;   /* the resolved destination: caller's output
+-                                       * buffer if set, else the ctx-owned one */
+-            frame->format = DRM_FORMAT_XRGB8888;
+-            frame->stride = desc->width * 4;
+-            frame->modifier = DRM_FORMAT_MOD_LINEAR;
+-            return 0;
++    {
++        int egl_avail = drmtap_gpu_egl_available(ctx);
++        if (ctx->nv12_requested && !egl_avail) {
++            drmtap_set_error(ctx, "nv12: EGL backend unavailable");
++            return -ENOTSUP;
++        }
++        if (egl_avail) {
++            void *egl_data = NULL;
++            size_t egl_size = 0;
++            ret = drmtap_gpu_egl_convert(ctx, desc->dma_buf_fd,
++                                         desc->width, desc->height,
++                                         desc->pitches[0], desc->format,
++                                         desc->modifier, desc->fb_id,
++                                         &egl_data, &egl_size);
++            if (ctx->nv12_requested) {
++                /* NV12 output has no CPU fallback: the frame either went straight
++                 * into a VAAPI surface or the caller falls back to a CPU convert. */
++                if (ret == 0) {
++                    if (ctx->nv12_result_valid) {
++                        return 0;
++                    }
++                    drmtap_set_error(ctx, "nv12: EGL convert produced no NV12 frame");
++                    return -EIO;
++                }
++                return ret;
++            }
++            if (ret == 0 && egl_data) {
++                frame->data = egl_data;   /* the resolved destination: caller's output
++                                           * buffer if set, else the ctx-owned one */
++                frame->format = DRM_FORMAT_XRGB8888;
++                frame->stride = desc->width * 4;
++                frame->modifier = DRM_FORMAT_MOD_LINEAR;
++                return 0;
++            }
++            drmtap_debug_log(ctx, "convert: EGL path failed (%d), CPU fallback",
++                             ret);
+         }
+-        drmtap_debug_log(ctx, "convert: EGL path failed (%d), CPU fallback",
+-                         ret);
++    }
++#else
++    if (ctx->nv12_requested) {
++        drmtap_set_error(ctx, "nv12: EGL backend unavailable (built without EGL)");
++        return -ENOTSUP;
+     }
+ #endif
+ 
+@@ -4276,3 +4320,121 @@ static int drmtap_convert_packet_impl(drmtap_ctx *ctx, const void *bytes, size_t
+     }
+     return r;
+ }
++
++/* ========================================================================= */
++/* NV12 DMA-BUF output (RustDesk extension)                                  */
++/* ========================================================================= */
++
++static int drmtap_enable_nv12_output_impl(drmtap_ctx *ctx, int enable) {
++    if (!ctx) {
++        return -EINVAL;
++    }
++    int on = enable ? 1 : 0;
++    ctx->nv12_enabled = on;
++    if (!on) {
++        if (ctx->nv12_result_valid) {
++            drmtap_nv12_release(&ctx->nv12_result);
++            ctx->nv12_result_valid = 0;
++        }
++        if (ctx->nv12_pool) {
++            drmtap_va_nv12_pool_unref(ctx->nv12_pool);
++            ctx->nv12_pool = NULL;
++        }
++    }
++    drmtap_debug_log(ctx, "nv12: output %s", on ? "enabled" : "disabled");
++    return 0;
++}
++
++/* Public entry: see drmtap_error_ensure (every error return leaves a message). */
++int drmtap_enable_nv12_output(drmtap_ctx *ctx, int enable) {
++    unsigned mark = drmtap_error_mark(ctx);
++    return drmtap_error_ensure(ctx, mark,
++                               drmtap_enable_nv12_output_impl(ctx, enable),
++                               "drmtap_enable_nv12_output");
++}
++
++static void nv12_frame_reset(drmtap_nv12_frame *frame) {
++    if (!frame) {
++        return;
++    }
++    memset(frame, 0, sizeof(*frame));
++    frame->dma_buf_fd = -1;
++}
++
++/* Take the NV12 frame the EGL backend produced (if any) into *frame. */
++static int nv12_finish_convert(drmtap_ctx *ctx, drmtap_nv12_frame *frame,
++                               int ret) {
++    ctx->nv12_requested = 0;
++    if (ret == 0 && ctx->nv12_result_valid) {
++        *frame = ctx->nv12_result;
++        nv12_frame_reset(&ctx->nv12_result);
++        ctx->nv12_result_valid = 0;
++        return 0;
++    }
++    if (ctx->nv12_result_valid) {
++        drmtap_nv12_release(&ctx->nv12_result);
++        ctx->nv12_result_valid = 0;
++    }
++    if (ret == 0) {
++        drmtap_set_error(ctx, "nv12: convert produced no NV12 frame");
++        return -EIO;
++    }
++    return ret;
++}
++
++static int drmtap_convert_dmabuf_nv12_impl(drmtap_ctx *ctx,
++                                           const drmtap_dmabuf_desc *desc,
++                                           drmtap_nv12_frame *frame) {
++    if (!ctx || !desc || !frame) {
++        return -EINVAL;
++    }
++    nv12_frame_reset(frame);
++    if (!ctx->nv12_enabled) {
++        drmtap_set_error(ctx, "nv12: output is not enabled on this context");
++        return -ENOTSUP;
++    }
++    drmtap_frame_info info;
++    memset(&info, 0, sizeof(info));
++    ctx->nv12_requested = 1;
++    ctx->nv12_result_valid = 0;
++    int ret = drmtap_convert_dmabuf_impl(ctx, desc, 0, NULL, &info);
++    return nv12_finish_convert(ctx, frame, ret);
++}
++
++int drmtap_convert_dmabuf_nv12(drmtap_ctx *ctx, const drmtap_dmabuf_desc *desc,
++                               drmtap_nv12_frame *frame) {
++    unsigned mark = drmtap_error_mark(ctx);
++    return drmtap_error_ensure(
++        ctx, mark,
++        drmtap_convert_dmabuf_nv12_impl(ctx, desc, frame),
++        "drmtap_convert_dmabuf_nv12");
++}
++
++static int drmtap_convert_packet_nv12_impl(drmtap_ctx *ctx, const void *bytes,
++                                           size_t len, const int *fds,
++                                           size_t nfds, drmtap_nv12_frame *frame) {
++    if (!ctx || !bytes || !frame || (nfds > 0 && !fds)) {
++        return -EINVAL;
++    }
++    nv12_frame_reset(frame);
++    if (!ctx->nv12_enabled) {
++        drmtap_set_error(ctx, "nv12: output is not enabled on this context");
++        return -ENOTSUP;
++    }
++    drmtap_frame_info info;
++    memset(&info, 0, sizeof(info));
++    ctx->nv12_requested = 1;
++    ctx->nv12_result_valid = 0;
++    int ret = drmtap_convert_packet_impl(ctx, bytes, len, fds, nfds, &info);
++    return nv12_finish_convert(ctx, frame, ret);
++}
++
++int drmtap_convert_packet_nv12(drmtap_ctx *ctx, const void *bytes, size_t len,
++                               const int *fds, size_t nfds,
++                               drmtap_nv12_frame *frame) {
++    unsigned mark = drmtap_error_mark(ctx);
++    return drmtap_error_ensure(
++        ctx, mark,
++        drmtap_convert_packet_nv12_impl(ctx, bytes, len, fds, nfds, frame),
++        "drmtap_convert_packet_nv12");
++}
+diff --git a/src/drmtap.c b/src/drmtap.c
+index c05d0b7..3ffdde9 100644
+--- a/src/drmtap.c
++++ b/src/drmtap.c
+@@ -816,6 +816,17 @@ void drmtap_close(drmtap_ctx *ctx) {
+      * thread never used the EGL path. */
+     drmtap_gpu_egl_thread_cleanup();
+ 
++    /* Release any NV12 frame/pool state still owned by the context. Frames
++     * handed to the caller hold their own pool reference and stay valid. */
++    if (ctx->nv12_result_valid) {
++        drmtap_nv12_release(&ctx->nv12_result);
++        ctx->nv12_result_valid = 0;
++    }
++    if (ctx->nv12_pool) {
++        drmtap_va_nv12_pool_unref(ctx->nv12_pool);
++        ctx->nv12_pool = NULL;
++    }
++
+     /* Stop helper if running */
+     drmtap_helper_stop(ctx);
+ 
+diff --git a/src/drmtap_internal.h b/src/drmtap_internal.h
+index bab4f66..dff56f3 100644
+--- a/src/drmtap_internal.h
++++ b/src/drmtap_internal.h
+@@ -292,8 +292,30 @@ struct drmtap_ctx {
+      * and neither reads nor fills its memo. Cleared at the start of every grab. */
+     int      sw_override_on;
+     drmtap_plane_rect sw_override;
++
++    /* ── NV12 DMA-BUF output (RustDesk extension) ──
++     * nv12_requested is set for the duration of a drmtap_convert_*_nv12 call:
++     * the EGL backend then renders into a pooled VAAPI surface's two planes
++     * instead of reading back to CPU memory, and fills nv12_result. */
++    int      nv12_enabled;
++    int      nv12_requested;
++    int      nv12_result_valid;
++    drmtap_nv12_frame nv12_result;
++    struct drmtap_va_nv12_pool *nv12_pool;
+ };
+ 
++/* NV12 VAAPI surface pool (va_nv12.c) */
++struct drmtap_va_nv12_pool;
++/* Internal claim behind drmtap_nv12_frame._priv (owned by the frame) */
++typedef struct {
++    struct drmtap_va_nv12_pool *pool;
++    int slot;
++    uint32_t surface_id;
++} drmtap_nv12_claim_t;
++int drmtap_va_nv12_acquire_frame(drmtap_ctx *ctx, uint32_t width, uint32_t height,
++                                 drmtap_nv12_frame *out);
++void drmtap_va_nv12_pool_unref(struct drmtap_va_nv12_pool *pool);
++
+ /* ========================================================================= */
+ /* Internal API (used across modules)                                        */
+ /* ========================================================================= */
+diff --git a/src/gpu_egl.c b/src/gpu_egl.c
+index 6ab726c..916e97f 100644
+--- a/src/gpu_egl.c
++++ b/src/gpu_egl.c
+@@ -349,6 +349,24 @@ typedef struct {
+ } egl_hash_t;
+ #define DRMTAP_HDR_RETRY_FRAMES 120u
+ 
++/* Import-once EGLImages for the Y (R8) and UV (GR88) layers of a pooled
++ * VAAPI surface. Keyed by pool + surface id: the pool recycles surfaces
++ * without changing the underlying buffer, so the imported textures keep
++ * aliasing the live surface memory across frames. */
++#define DRMTAP_NV12_EGL_SLOTS 8
++typedef struct {
++    int used;
++    const drmtap_ctx *owner;
++    const struct drmtap_va_nv12_pool *pool;
++    int pool_slot;
++    uint32_t surface_id;
++    uint32_t width, height;
++    uint32_t y_offset, y_pitch, uv_offset, uv_pitch;
++    uint64_t modifier;
++    EGLImageKHR y_image, uv_image;
++    GLuint y_texture, uv_texture;
++} egl_nv12_slot_t;
++
+ /* Per-thread EGL context and GL resources */
+ typedef struct {
+     EGLDisplay display;        /* the display of `device_path`'s device */
+@@ -379,6 +397,10 @@ typedef struct {
+     unsigned next_evict;  /* round-robin eviction cursor for image_slots */
+     int cache_disabled;   /* DRMTAP_NO_IMAGE_CACHE=1 */
+     egl_hash_t hash;
++    GLuint nv12_y_program;
++    GLuint nv12_uv_program;
++    egl_nv12_slot_t nv12_slots[DRMTAP_NV12_EGL_SLOTS];
++    unsigned nv12_next_evict;
+ } egl_state_t;
+ 
+ /* The per-thread EGL context + GL resources.
+@@ -558,6 +580,49 @@ static const char *fragment_shader_src =
+     "    gl_FragColor = vec4(rgb.b, rgb.g, rgb.r, c.a);\n"
+     "}\n";
+ 
++/* NV12 output shaders (OpenGL ES 3.00). The linear texture holds the frame in
++ * BGRA channel order (fragment shader writes rgb.b, rgb.g, rgb.r), so .bgr
++ * restores RGB. BT.601 studio swing matches libyuv ARGBToNV12. */
++static const char *nv12_vertex_shader_src =
++    "#version 300 es\n"
++    "in vec2 in_position;\n"
++    "void main() {\n"
++    "    gl_Position = vec4(in_position, 0.0, 1.0);\n"
++    "}\n";
++
++static const char *nv12_y_fs_src =
++    "#version 300 es\n"
++    "precision highp float;\n"
++    "uniform sampler2D image;\n"
++    "out vec4 fragColor;\n"
++    "void main() {\n"
++    "    vec4 c = texelFetch(image, ivec2(floor(gl_FragCoord.xy)), 0);\n"
++    "    vec3 rgb = c.bgr;\n"
++    "    float y = dot(rgb, vec3(0.299, 0.587, 0.114));\n"
++    "    fragColor = vec4(clamp((16.0 + 219.0 * y) / 255.0, 0.0, 1.0), 0.0, 0.0, 1.0);\n"
++    "}\n";
++
++static const char *nv12_uv_fs_src =
++    "#version 300 es\n"
++    "precision highp float;\n"
++    "uniform sampler2D image;\n"
++    "out vec4 fragColor;\n"
++    "void main() {\n"
++    "    ivec2 sz = textureSize(image, 0);\n"
++    "    ivec2 p = ivec2(floor(gl_FragCoord.xy));\n"
++    "    ivec2 c0 = min(p * 2, sz - 1);\n"
++    "    ivec2 c1 = min(p * 2 + 1, sz - 1);\n"
++    "    vec3 s00 = texelFetch(image, ivec2(c0.x, c0.y), 0).bgr;\n"
++    "    vec3 s10 = texelFetch(image, ivec2(c1.x, c0.y), 0).bgr;\n"
++    "    vec3 s01 = texelFetch(image, ivec2(c0.x, c1.y), 0).bgr;\n"
++    "    vec3 s11 = texelFetch(image, ivec2(c1.x, c1.y), 0).bgr;\n"
++    "    vec3 rgb = (s00 + s10 + s01 + s11) * 0.25;\n"
++    "    float u = -0.168736 * rgb.r - 0.331264 * rgb.g + 0.5 * rgb.b;\n"
++    "    float v = 0.5 * rgb.r - 0.418688 * rgb.g - 0.081312 * rgb.b;\n"
++    "    fragColor = vec4(clamp((128.0 + 224.0 * u) / 255.0, 0.0, 1.0),\n"
++    "                     clamp((128.0 + 224.0 * v) / 255.0, 0.0, 1.0), 0.0, 1.0);\n"
++    "}\n";
++
+ /* ========================================================================= */
+ /* GL helpers                                                                */
+ /* ========================================================================= */
+@@ -900,19 +965,24 @@ static int egl_init(drmtap_ctx *ctx, egl_state_t *state) {
+         return -EIO;
+     }
+ 
+-    /* Opt-in skip-unchanged wants an ES 3 context; anything short of that falls
+-     * through to the ES 2 context below, i.e. today's path. */
++    /* Opt-in skip-unchanged wants an ES 3 context; NV12 output needs one too.
++     * Anything short of that falls through to the ES 2 context below. */
+     const char *skip_env = secure_getenv("DRMTAP_SKIP_UNCHANGED");
+     int want_hash = (skip_env && skip_env[0] == '1');
++    int want_es3 = want_hash || ctx->nv12_enabled != 0;
+     state->context = EGL_NO_CONTEXT;
+-    if (want_hash) {
++    state->hash.es3 = 0;
++    if (want_es3) {
+         EGLint ctx3[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
+         state->context = eglCreateContext(state->display, config, EGL_NO_CONTEXT, ctx3);
+         if (state->context == EGL_NO_CONTEXT) {
++            if (want_hash) {
++                drmtap_debug_log(ctx, "egl: skip-unchanged unavailable (no ES 3 context)");
++            }
+             want_hash = 0;
+-            drmtap_debug_log(ctx, "egl: skip-unchanged unavailable (no ES 3 context)");
++        } else {
++            state->hash.es3 = want_hash;
+         }
+-        state->hash.es3 = want_hash;
+     }
+     if (state->context == EGL_NO_CONTEXT) {
+         EGLint context_attribs[] = {
+@@ -993,6 +1063,22 @@ static void egl_image_slot_release(egl_state_t *st, egl_image_slot_t *slot) {
+     memset(slot, 0, sizeof(*slot));
+ }
+ 
++static void egl_nv12_slot_release(egl_state_t *st, egl_nv12_slot_t *slot) {
++    if (slot->y_texture) {
++        glDeleteTextures(1, &slot->y_texture);
++    }
++    if (slot->uv_texture) {
++        glDeleteTextures(1, &slot->uv_texture);
++    }
++    if (slot->y_image != EGL_NO_IMAGE_KHR && pfn_eglDestroyImageKHR) {
++        pfn_eglDestroyImageKHR(st->display, slot->y_image);
++    }
++    if (slot->uv_image != EGL_NO_IMAGE_KHR && pfn_eglDestroyImageKHR) {
++        pfn_eglDestroyImageKHR(st->display, slot->uv_image);
++    }
++    memset(slot, 0, sizeof(*slot));
++}
++
+ static void egl_cleanup(egl_state_t *st) {
+     if (!st->initialized) {
+         return;
+@@ -1004,6 +1090,10 @@ static void egl_cleanup(egl_state_t *st) {
+     for (int i = 0; i < DRMTAP_EGL_IMAGE_SLOTS; i++) {
+         egl_image_slot_release(st, &st->image_slots[i]);
+     }
++    for (int i = 0; i < DRMTAP_NV12_EGL_SLOTS; i++) {
++        egl_nv12_slot_release(st, &st->nv12_slots[i]);
++    }
++    st->nv12_next_evict = 0;
+     st->next_evict = 0;
+     hash_release(&st->hash);
+     if (st->linear_texture) {
+@@ -1027,6 +1117,12 @@ static void egl_cleanup(egl_state_t *st) {
+     if (st->hdr_post_program) {
+         glDeleteProgram(st->hdr_post_program);
+     }
++    if (st->nv12_y_program) {
++        glDeleteProgram(st->nv12_y_program);
++    }
++    if (st->nv12_uv_program) {
++        glDeleteProgram(st->nv12_uv_program);
++    }
+     /* Release the context from this thread before destroying it. MUST NOT
+      * eglTerminate(st->display): that display is shared by every capture thread
+      * using the same DRM device; terminating it invalidates those threads' live
+@@ -1040,6 +1136,8 @@ static void egl_cleanup(egl_state_t *st) {
+     st->program = 0;
+     st->compose_program = 0;
+     st->hdr_post_program = 0;
++    st->nv12_y_program = 0;
++    st->nv12_uv_program = 0;
+     st->fbo = 0;
+     st->linear_texture = 0;
+     st->hdr_compose_texture = 0;
+@@ -1393,6 +1491,276 @@ static int egl_make_external_texture(drmtap_ctx *ctx, EGLImageKHR image,
+     return 0;
+ }
+ 
++/* Import one plane (R8 for Y, GR88 for interleaved UV) of an exported NV12
++ * surface as a 2D EGLImage. */
++static EGLImageKHR nv12_create_plane_image(drmtap_ctx *ctx, egl_state_t *st,
++                                           const drmtap_nv12_frame *f,
++                                           uint32_t width, uint32_t height,
++                                           uint32_t fourcc, uint32_t offset,
++                                           uint32_t pitch) {
++    if (offset > (uint32_t)INT32_MAX || pitch > (uint32_t)INT32_MAX) {
++        drmtap_set_error(ctx, "nv12: plane offset %u / pitch %u does not fit in EGLint",
++                         offset, pitch);
++        return EGL_NO_IMAGE_KHR;
++    }
++    EGLint attribs[20];
++    int ai = 0;
++    attribs[ai++] = EGL_WIDTH;
++    attribs[ai++] = (EGLint)width;
++    attribs[ai++] = EGL_HEIGHT;
++    attribs[ai++] = (EGLint)height;
++    attribs[ai++] = EGL_LINUX_DRM_FOURCC_EXT;
++    attribs[ai++] = (EGLint)fourcc;
++    attribs[ai++] = EGL_DMA_BUF_PLANE0_FD_EXT;
++    attribs[ai++] = f->dma_buf_fd;
++    attribs[ai++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT;
++    attribs[ai++] = (EGLint)offset;
++    attribs[ai++] = EGL_DMA_BUF_PLANE0_PITCH_EXT;
++    attribs[ai++] = (EGLint)pitch;
++    if (f->modifier != DRM_FORMAT_MOD_INVALID) {
++        attribs[ai++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
++        attribs[ai++] = (EGLint)(f->modifier & 0xFFFFFFFFu);
++        attribs[ai++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT;
++        attribs[ai++] = (EGLint)(f->modifier >> 32);
++    }
++    attribs[ai++] = EGL_NONE;
++    EGLImageKHR image = pfn_eglCreateImageKHR(st->display, EGL_NO_CONTEXT,
++                                              EGL_LINUX_DMA_BUF_EXT, NULL,
++                                              attribs);
++    if (image == EGL_NO_IMAGE_KHR) {
++        EGLint err = eglGetError();
++        drmtap_set_error(ctx, "nv12: eglCreateImage failed for plane %s "
++                         "(%ux%u offset=%u pitch=%u modifier=0x%llx): 0x%x",
++                         drmtap_fourcc_str(fourcc, (char[11]){0}), width, height,
++                         offset, pitch, (unsigned long long)f->modifier, err);
++    }
++    return image;
++}
++
++/* Wrap an EGLImage in a GL_TEXTURE_2D texture (R8 / GR88 data textures do
++ * not use the external-target path). Leaves the texture bound on unit 0. */
++static int nv12_make_plane_texture(drmtap_ctx *ctx, EGLImageKHR image,
++                                   GLuint *out_tex) {
++    GLuint tex = 0;
++    glGenTextures(1, &tex);
++    if (!tex) {
++        drmtap_set_error(ctx, "nv12: glGenTextures failed");
++        return -EIO;
++    }
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, tex);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    pfn_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
++    GLenum err = glGetError();
++    if (err != GL_NO_ERROR) {
++        drmtap_set_error(ctx, "nv12: glEGLImageTargetTexture2DOES failed: 0x%x", err);
++        glBindTexture(GL_TEXTURE_2D, 0);
++        glDeleteTextures(1, &tex);
++        return -EIO;
++    }
++    *out_tex = tex;
++    return 0;
++}
++
++/* Import-once cache of the Y/UV EGLImages of pooled VAAPI surfaces. The pool
++ * recycles a surface (and its backing memory) across frames, so an entry stays
++ * valid for the whole life of the surface; eviction only drops an import when
++ * the slot is needed for another surface. */
++static egl_nv12_slot_t *egl_nv12_get_slot(drmtap_ctx *ctx, egl_state_t *st,
++                                          const drmtap_nv12_frame *f) {
++    const drmtap_nv12_claim_t *claim = (const drmtap_nv12_claim_t *)f->_priv;
++    if (!claim) {
++        drmtap_set_error(ctx, "nv12: frame carries no pool claim");
++        return NULL;
++    }
++    uint32_t uv_w = (f->width + 1u) / 2u;
++    uint32_t uv_h = (f->height + 1u) / 2u;
++
++    egl_nv12_slot_t *hit = NULL;
++    egl_nv12_slot_t *free_slot = NULL;
++    for (int i = 0; i < DRMTAP_NV12_EGL_SLOTS; i++) {
++        egl_nv12_slot_t *s = &st->nv12_slots[i];
++        if (!s->used) {
++            if (!free_slot) {
++                free_slot = s;
++            }
++            continue;
++        }
++        if (s->owner != ctx) {
++            /* Slots belong to the capture context that imported them; a
++             * thread repurposed for another ctx must not keep aliasing the
++             * previous context's pool. */
++            egl_nv12_slot_release(st, s);
++            if (!free_slot) {
++                free_slot = s;
++            }
++            continue;
++        }
++        if (s->pool == claim->pool && s->pool_slot == claim->slot &&
++            s->surface_id == claim->surface_id &&
++            s->width == f->width && s->height == f->height &&
++            s->y_offset == f->offsets[0] && s->y_pitch == f->pitches[0] &&
++            s->uv_offset == f->offsets[1] && s->uv_pitch == f->pitches[1] &&
++            s->modifier == f->modifier) {
++            hit = s;
++            break;
++        }
++    }
++    if (hit) {
++        return hit;
++    }
++    egl_nv12_slot_t *dst = free_slot;
++    if (!dst) {
++        dst = &st->nv12_slots[st->nv12_next_evict % DRMTAP_NV12_EGL_SLOTS];
++        st->nv12_next_evict++;
++        egl_nv12_slot_release(st, dst);
++    }
++    memset(dst, 0, sizeof(*dst));
++    dst->y_image = EGL_NO_IMAGE_KHR;
++    dst->uv_image = EGL_NO_IMAGE_KHR;
++    dst->y_image = nv12_create_plane_image(ctx, st, f, f->width, f->height,
++                                           DRM_FORMAT_R8, f->offsets[0],
++                                           f->pitches[0]);
++    if (dst->y_image == EGL_NO_IMAGE_KHR) {
++        goto fail;
++    }
++    dst->uv_image = nv12_create_plane_image(ctx, st, f, uv_w, uv_h,
++                                            DRM_FORMAT_GR88, f->offsets[1],
++                                            f->pitches[1]);
++    if (dst->uv_image == EGL_NO_IMAGE_KHR) {
++        goto fail;
++    }
++    if (nv12_make_plane_texture(ctx, dst->y_image, &dst->y_texture) != 0 ||
++        nv12_make_plane_texture(ctx, dst->uv_image, &dst->uv_texture) != 0) {
++        goto fail;
++    }
++    dst->used = 1;
++    dst->owner = ctx;
++    dst->pool = claim->pool;
++    dst->pool_slot = claim->slot;
++    dst->surface_id = claim->surface_id;
++    dst->width = f->width;
++    dst->height = f->height;
++    dst->y_offset = f->offsets[0];
++    dst->y_pitch = f->pitches[0];
++    dst->uv_offset = f->offsets[1];
++    dst->uv_pitch = f->pitches[1];
++    dst->modifier = f->modifier;
++    return dst;
++
++fail:
++    egl_nv12_slot_release(st, dst);
++    return NULL;
++}
++
++/* The NV12 shaders only use attribute 0 (in_position); attribute 1 stays
++ * disabled so a stale texcoord array cannot make the draw read out of bounds. */
++static void nv12_draw_fullscreen(void) {
++    static const float vertices[] = {
++        -1.0f, -1.0f,
++         1.0f, -1.0f,
++        -1.0f,  1.0f,
++         1.0f,  1.0f,
++    };
++    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), vertices);
++    glEnableVertexAttribArray(0);
++    glDisableVertexAttribArray(1);
++    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++    glDisableVertexAttribArray(0);
++}
++
++/* Render state.linear_texture (already the finished frame in BGRA channel
++ * order) into a freshly acquired NV12 VAAPI surface and hand that frame to
++ * ctx->nv12_result. Called from the convert/compose paths under g_convert_lock
++ * right after their glFinish(), instead of reading back to CPU memory. */
++static int egl_nv12_render(drmtap_ctx *ctx, egl_state_t *st,
++                           uint32_t width, uint32_t height) {
++    if (!st->gles_es3) {
++        drmtap_set_error(ctx, "nv12: output needs an OpenGL ES 3 context");
++        return -ENOTSUP;
++    }
++    if (!st->nv12_y_program) {
++        st->nv12_y_program = create_program(nv12_vertex_shader_src, nv12_y_fs_src);
++    }
++    if (!st->nv12_uv_program) {
++        st->nv12_uv_program = create_program(nv12_vertex_shader_src, nv12_uv_fs_src);
++    }
++    if (!st->nv12_y_program || !st->nv12_uv_program) {
++        drmtap_set_error(ctx, "nv12: the NV12 output shaders did not build");
++        return -EIO;
++    }
++    drmtap_nv12_frame nf;
++    int ret = drmtap_va_nv12_acquire_frame(ctx, width, height, &nf);
++    if (ret != 0) {
++        return ret;
++    }
++    egl_nv12_slot_t *slot = egl_nv12_get_slot(ctx, st, &nf);
++    if (!slot) {
++        drmtap_nv12_release(&nf);
++        return -EIO;
++    }
++    uint32_t uv_w = (width + 1u) / 2u;
++    uint32_t uv_h = (height + 1u) / 2u;
++
++    /* Drain stale error state so the checks below only report this pass. */
++    while (glGetError() != GL_NO_ERROR) {}
++    glBindFramebuffer(GL_FRAMEBUFFER, st->fbo);
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, st->linear_texture);
++
++    /* Y plane: full resolution, one texel per source pixel. */
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                           GL_TEXTURE_2D, slot->y_texture, 0);
++    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
++        drmtap_set_error(ctx, "nv12: Y plane framebuffer incomplete");
++        ret = -EIO;
++        goto release;
++    }
++    glViewport(0, 0, (GLsizei)width, (GLsizei)height);
++    glUseProgram(st->nv12_y_program);
++    glUniform1i(glGetUniformLocation(st->nv12_y_program, "image"), 0);
++    nv12_draw_fullscreen();
++
++    /* UV plane: half resolution, 2x2 box of the source per texel. */
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                           GL_TEXTURE_2D, slot->uv_texture, 0);
++    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
++        drmtap_set_error(ctx, "nv12: UV plane framebuffer incomplete");
++        ret = -EIO;
++        goto release;
++    }
++    glViewport(0, 0, (GLsizei)uv_w, (GLsizei)uv_h);
++    glUseProgram(st->nv12_uv_program);
++    glUniform1i(glGetUniformLocation(st->nv12_uv_program, "image"), 0);
++    nv12_draw_fullscreen();
++    glFinish();
++
++    GLenum err = glGetError();
++    if (err != GL_NO_ERROR) {
++        drmtap_set_error(ctx, "nv12: GL error 0x%x across NV12 render", err);
++        ret = -EIO;
++        goto release;
++    }
++    ctx->nv12_result = nf;
++    ctx->nv12_result_valid = 1;
++    {
++        const drmtap_nv12_claim_t *claim =
++            (const drmtap_nv12_claim_t *)nf._priv;
++        drmtap_debug_log(ctx, "nv12: rendered %ux%u into VA surface 0x%x (slot %d)",
++                         width, height, claim ? claim->surface_id : 0u,
++                         claim ? claim->slot : -1);
++    }
++    return 0;
++
++release:
++    glBindTexture(GL_TEXTURE_2D, 0);
++    drmtap_nv12_release(&nf);
++    return ret;
++}
++
+ /* ========================================================================= */
+ /* Public API                                                                */
+ /* ========================================================================= */
+@@ -1534,7 +1902,9 @@ static int egl_convert_impl(drmtap_ctx *ctx,
+      * down and rebuild rather than sample another GPU's display. (Comparing the
+      * device path, not the display handle, keeps this off the lock on the
+      * per-frame path.) */
+-    if (state.initialized && strcmp(state.device_path, ctx->device_path) != 0) {
++    if (state.initialized &&
++        (strcmp(state.device_path, ctx->device_path) != 0 ||
++         (ctx->nv12_requested && !state.gles_es3))) {
+         drmtap_debug_log(ctx, "egl: thread moved from %s to %s, rebuilding the "
+                          "GL context on the new device",
+                          state.device_path, ctx->device_path);
+@@ -1547,6 +1917,11 @@ static int egl_convert_impl(drmtap_ctx *ctx,
+             return ret;
+         }
+     }
++    if (ctx->nv12_requested && !state.gles_es3) {
++        drmtap_set_error(ctx, "nv12: an OpenGL ES 3 context is required for "
++                         "NV12 output");
++        return -ENOTSUP;
++    }
+ 
+     /* Ensure display is initialized for this thread and context is current */
+     eglBindAPI(EGL_OPENGL_ES_API);
+@@ -1733,6 +2108,14 @@ static int egl_convert_impl(drmtap_ctx *ctx,
+ 
+     /* Ensure GPU rendering is complete before reading back */
+     glFinish();
++    if (ctx->nv12_requested) {
++        ret = egl_nv12_render(ctx, &state, width, height);
++        if (ret == 0) {
++            *out_data = NULL;
++            *out_size = 0;
++        }
++        goto cleanup;
++    }
+     /* Below 1080p the convert is already cheap; the hash pass costs more than it saves
+      * (measured: 1024x600 on Jetson Orin, 0.9 -> 1.5 ms CPU per frame). */
+     int hashing = state.hash.on && !ctx->user_out &&
+@@ -2278,7 +2661,9 @@ static int egl_compose_impl(drmtap_ctx *ctx, const drmtap_layer_set *set,
+         return dim;
+     }
+     int ret;
+-    if (state.initialized && strcmp(state.device_path, ctx->device_path) != 0) {
++    if (state.initialized &&
++        (strcmp(state.device_path, ctx->device_path) != 0 ||
++         (ctx->nv12_requested && !state.gles_es3))) {
+         egl_cleanup(&state);
+     }
+     if (!state.initialized) {
+@@ -2287,6 +2672,11 @@ static int egl_compose_impl(drmtap_ctx *ctx, const drmtap_layer_set *set,
+             return ret;
+         }
+     }
++    if (ctx->nv12_requested && !state.gles_es3) {
++        drmtap_set_error(ctx, "nv12: an OpenGL ES 3 context is required for "
++                         "NV12 output");
++        return -ENOTSUP;
++    }
+     eglBindAPI(EGL_OPENGL_ES_API);
+     {
+         EGLint _maj, _min;
+@@ -2433,6 +2823,14 @@ static int egl_compose_impl(drmtap_ctx *ctx, const drmtap_layer_set *set,
+         compose_draw_layers(prog, set, texs, width, height);
+     }
+     glFinish();
++    if (ctx->nv12_requested) {
++        ret = egl_nv12_render(ctx, &state, width, height);
++        if (ret == 0) {
++            *out_data = NULL;
++            *out_size = 0;
++        }
++        goto cleanup;
++    }
+ 
+     uint64_t key = drmtap_layers_key(set);
+     int hashing = state.hash.on && !ctx->user_out &&
+diff --git a/src/va_nv12.c b/src/va_nv12.c
+new file mode 100644
+index 0000000..6a1566a
+--- /dev/null
++++ b/src/va_nv12.c
+@@ -0,0 +1,469 @@
++/*
++ * libdrmtap — DRM/KMS screen capture library for Linux
++ * https://github.com/fxd0h/libdrmtap
++ *
++ * Copyright (c) 2026 Mariano Abad <weimaraner@gmail.com>
++ * SPDX-License-Identifier: MIT
++ */
++
++/**
++ * @file va_nv12.c
++ * @brief VAAPI surface pool for NV12 DMA-BUF output
++ *
++ * Owns a small pool of NV12 VAAPI surfaces on the context's DRM device. Each
++ * converted frame exports one surface as a DRM_PRIME_2 DMA-BUF whose two
++ * layers (R8 for Y, GR88 for interleaved UV) are rendered by gpu_egl.c. The
++ * pool is refcounted: the context holds one reference and every acquired frame
++ * holds another, so drmtap_nv12_release() works from any thread and after the
++ * context is gone.
++ *
++ * libva and libva-drm are resolved with dlopen()/dlsym() (never DT_NEEDED) and
++ * only the minimal VA types/constants are mirrored here, so building
++ * libdrmtap still does not require libva headers. The handles are never
++ * dlclose()d, like the EGL ones: a driver's thread-local state does not
++ * survive an unload.
++ */
++
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++
++#include <stdlib.h>
++#include <string.h>
++#include <errno.h>
++#include <stdint.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <dlfcn.h>
++#include <pthread.h>
++#include <sys/auxv.h>
++
++#include <libdrm/drm_fourcc.h>
++#include "drmtap_internal.h"
++
++/* ========================================================================= */
++/* Minimal libva ABI (only what we call)                                     */
++/* ========================================================================= */
++
++typedef unsigned int VASurfaceID;
++typedef void *VADisplay;
++
++#define VA_STATUS_SUCCESS 0
++#define VA_RT_FORMAT_YUV420 0x00000001u
++#define VA_FOURCC_NV12 0x3231564Eu
++
++#define VA_SURFACE_ATTRIB_SETTABLE 0x00000002u
++#define VASurfaceAttribPixelFormat 1
++#define VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 0x40000000u
++
++#define VA_EXPORT_SURFACE_READ_WRITE 0x0003u
++#define VA_EXPORT_SURFACE_SEPARATE_LAYERS 0x0004u
++
++/* VAGenericValue: a type tag plus a union whose largest member is a pointer
++ * (alignment 8), matching libva's layout. */
++typedef struct {
++    int32_t type; /* VAGenericValueTypeInteger = 1, Pointer = 3 */
++    union {
++        int32_t i;
++        float f;
++        void *p;
++        void (*fn)(void);
++    } value;
++} va_generic_value_t;
++
++typedef struct {
++    int type;
++    uint32_t flags;
++    va_generic_value_t value;
++} va_surface_attrib_t;
++
++typedef struct {
++    uint32_t fourcc;
++    uint32_t width;
++    uint32_t height;
++    uint32_t num_objects;
++    struct {
++        int fd;
++        uint32_t size;
++        uint64_t drm_format_modifier;
++    } objects[4];
++    uint32_t num_layers;
++    struct {
++        uint32_t drm_format;
++        uint32_t num_planes;
++        uint32_t object_index[4];
++        uint32_t offset[4];
++        uint32_t pitch[4];
++    } layers[4];
++} va_drm_prime_surface_desc_t;
++
++typedef VADisplay (*pfn_vaGetDisplayDRM_t)(int fd);
++typedef int (*pfn_vaInitialize_t)(VADisplay dpy, int *major, int *minor);
++typedef int (*pfn_vaTerminate_t)(VADisplay dpy);
++typedef int (*pfn_vaCreateSurfaces_t)(VADisplay dpy, unsigned int format,
++                                      unsigned int width, unsigned int height,
++                                      VASurfaceID *surfaces, unsigned int num_surfaces,
++                                      va_surface_attrib_t *attrib_list,
++                                      unsigned int num_attribs);
++typedef int (*pfn_vaDestroySurfaces_t)(VADisplay dpy, VASurfaceID *surfaces, int num_surfaces);
++typedef int (*pfn_vaExportSurfaceHandle_t)(VADisplay dpy, VASurfaceID surface_id,
++                                           uint32_t mem_type, uint32_t flags,
++                                           void *descriptor);
++
++typedef struct {
++    pfn_vaGetDisplayDRM_t vaGetDisplayDRM;
++    pfn_vaInitialize_t vaInitialize;
++    pfn_vaTerminate_t vaTerminate;
++    pfn_vaCreateSurfaces_t vaCreateSurfaces;
++    pfn_vaDestroySurfaces_t vaDestroySurfaces;
++    pfn_vaExportSurfaceHandle_t vaExportSurfaceHandle;
++} va_lib_t;
++
++static pthread_mutex_t g_va_lib_lock = PTHREAD_MUTEX_INITIALIZER;
++static int g_va_lib_state; /* 0 = not attempted, 1 = loaded, -1 = failed */
++static va_lib_t g_va_lib;
++
++static int load_va_lib(void) {
++    pthread_mutex_lock(&g_va_lib_lock);
++    if (g_va_lib_state == 0) {
++        g_va_lib_state = -1;
++        /* Same rule as the GL loader: never load driver libraries into a
++         * setuid/setgid/file-capability process, where the caller controls
++         * their environment. */
++        if (!getauxval(AT_SECURE)) {
++            void *va = dlopen("libva.so.2", RTLD_NOW | RTLD_LOCAL);
++            if (!va) {
++                va = dlopen("libva.so", RTLD_NOW | RTLD_LOCAL);
++            }
++            void *va_drm = dlopen("libva-drm.so.2", RTLD_NOW | RTLD_LOCAL);
++            if (!va_drm) {
++                va_drm = dlopen("libva-drm.so", RTLD_NOW | RTLD_LOCAL);
++            }
++            if (va && va_drm) {
++                int ok = 1;
++#define DRMTAP_LOAD_VA_SYM(handle, field, sym)                          \
++                do {                                                    \
++                    *(void **)&g_va_lib.field = dlsym((handle), (sym)); \
++                    if (!g_va_lib.field) {                              \
++                        ok = 0;                                         \
++                    }                                                   \
++                } while (0)
++                DRMTAP_LOAD_VA_SYM(va_drm, vaGetDisplayDRM, "vaGetDisplayDRM");
++                DRMTAP_LOAD_VA_SYM(va, vaInitialize, "vaInitialize");
++                DRMTAP_LOAD_VA_SYM(va, vaTerminate, "vaTerminate");
++                DRMTAP_LOAD_VA_SYM(va, vaCreateSurfaces, "vaCreateSurfaces");
++                DRMTAP_LOAD_VA_SYM(va, vaDestroySurfaces, "vaDestroySurfaces");
++                DRMTAP_LOAD_VA_SYM(va, vaExportSurfaceHandle, "vaExportSurfaceHandle");
++#undef DRMTAP_LOAD_VA_SYM
++                if (ok) {
++                    g_va_lib_state = 1;
++                }
++            }
++            /* The two handles are intentionally leaked: see the file comment. */
++        }
++    }
++    int ret = g_va_lib_state == 1 ? 0 : -1;
++    pthread_mutex_unlock(&g_va_lib_lock);
++    return ret;
++}
++
++/* ========================================================================= */
++/* Surface pool                                                              */
++/* ========================================================================= */
++
++/* Enough slots for the frames in flight between convert, inter-thread frame
++ * slot and encoder plus some slack. */
++#define DRMTAP_VA_NV12_SLOTS 6
++
++struct drmtap_va_nv12_pool {
++    pthread_mutex_t lock;
++    int refcount;
++    VADisplay dpy;
++    int drm_fd;
++    uint32_t width;
++    uint32_t height;
++    int num_created;
++    VASurfaceID surfaces[DRMTAP_VA_NV12_SLOTS];
++    int in_use[DRMTAP_VA_NV12_SLOTS];
++};
++
++/* drmtap_nv12_claim_t (frame->_priv) is declared in drmtap_internal.h so the
++ * EGL backend can key its image cache on pool + surface. */
++
++static void pool_destroy(struct drmtap_va_nv12_pool *pool) {
++    if (!pool) {
++        return;
++    }
++    if (pool->num_created > 0 && g_va_lib.vaDestroySurfaces) {
++        g_va_lib.vaDestroySurfaces(pool->dpy, pool->surfaces,
++                                   pool->num_created);
++    }
++    if (pool->dpy && g_va_lib.vaTerminate) {
++        g_va_lib.vaTerminate(pool->dpy);
++    }
++    /* libva-drm may or may not own the display fd across versions; only close
++     * it if it is still open after vaTerminate. */
++    if (pool->drm_fd >= 0 && fcntl(pool->drm_fd, F_GETFD) != -1) {
++        close(pool->drm_fd);
++    }
++    pthread_mutex_destroy(&pool->lock);
++    free(pool);
++}
++
++static void pool_unref(struct drmtap_va_nv12_pool *pool) {
++    if (!pool) {
++        return;
++    }
++    int last = 0;
++    pthread_mutex_lock(&pool->lock);
++    if (--pool->refcount <= 0) {
++        last = 1;
++    }
++    pthread_mutex_unlock(&pool->lock);
++    if (last) {
++        pool_destroy(pool);
++    }
++}
++
++static void pool_ref(struct drmtap_va_nv12_pool *pool) {
++    pthread_mutex_lock(&pool->lock);
++    pool->refcount++;
++    pthread_mutex_unlock(&pool->lock);
++}
++
++/* Record the first creation failure message on the context. */
++static struct drmtap_va_nv12_pool *pool_create(drmtap_ctx *ctx,
++                                               uint32_t width, uint32_t height) {
++    if (load_va_lib() != 0) {
++        drmtap_set_error(ctx, "nv12: libva/libva-drm could not be loaded");
++        return NULL;
++    }
++    if (!ctx->device_path[0]) {
++        drmtap_set_error(ctx, "nv12: context has no DRM device path");
++        return NULL;
++    }
++    struct drmtap_va_nv12_pool *pool = calloc(1, sizeof(*pool));
++    if (!pool) {
++        drmtap_set_error(ctx, "nv12: out of memory");
++        return NULL;
++    }
++    pthread_mutex_init(&pool->lock, NULL);
++    pool->refcount = 1;
++    pool->drm_fd = -1;
++    pool->width = width;
++    pool->height = height;
++    pool->drm_fd = open(ctx->device_path, O_RDWR | O_CLOEXEC);
++    if (pool->drm_fd < 0) {
++        drmtap_set_error(ctx, "nv12: open(%s) failed: %s", ctx->device_path,
++                         strerror(errno));
++        goto fail;
++    }
++    pool->dpy = g_va_lib.vaGetDisplayDRM(pool->drm_fd);
++    if (!pool->dpy) {
++        drmtap_set_error(ctx, "nv12: vaGetDisplayDRM(%s) failed", ctx->device_path);
++        goto fail;
++    }
++    int major = 0, minor = 0;
++    int st = g_va_lib.vaInitialize(pool->dpy, &major, &minor);
++    if (st != VA_STATUS_SUCCESS) {
++        drmtap_set_error(ctx, "nv12: vaInitialize(%s) failed: status %d",
++                         ctx->device_path, st);
++        pool->dpy = NULL; /* vaInitialize failed: nothing to terminate */
++        goto fail;
++    }
++    va_surface_attrib_t attr;
++    memset(&attr, 0, sizeof(attr));
++    attr.type = VASurfaceAttribPixelFormat;
++    attr.flags = VA_SURFACE_ATTRIB_SETTABLE;
++    attr.value.type = 1; /* VAGenericValueTypeInteger */
++    attr.value.value.i = (int32_t)VA_FOURCC_NV12;
++    for (int i = 0; i < DRMTAP_VA_NV12_SLOTS; i++) {
++        VASurfaceID sid = 0;
++        st = g_va_lib.vaCreateSurfaces(pool->dpy, VA_RT_FORMAT_YUV420, width, height,
++                                       &sid, 1, &attr, 1);
++        if (st != VA_STATUS_SUCCESS) {
++            drmtap_set_error(ctx, "nv12: vaCreateSurfaces(%ux%u) failed: status %d",
++                             width, height, st);
++            goto fail;
++        }
++        pool->surfaces[pool->num_created++] = sid;
++    }
++    drmtap_debug_log(ctx, "nv12: VAAPI surface pool %ux%u (%d surfaces) on %s",
++                     width, height, pool->num_created, ctx->device_path);
++    return pool;
++
++fail:
++    if (pool->dpy && g_va_lib.vaTerminate) {
++        if (pool->num_created > 0) {
++            g_va_lib.vaDestroySurfaces(pool->dpy, pool->surfaces, pool->num_created);
++        }
++        g_va_lib.vaTerminate(pool->dpy);
++    }
++    if (pool->drm_fd >= 0) {
++        close(pool->drm_fd);
++    }
++    pthread_mutex_destroy(&pool->lock);
++    free(pool);
++    return NULL;
++}
++
++static int pool_acquire(drmtap_ctx *ctx, struct drmtap_va_nv12_pool *pool,
++                        uint32_t width, uint32_t height, drmtap_nv12_frame *out) {
++    pthread_mutex_lock(&pool->lock);
++    int slot = -1;
++    for (int i = 0; i < pool->num_created; i++) {
++        if (!pool->in_use[i]) {
++            slot = i;
++            pool->in_use[i] = 1;
++            break;
++        }
++    }
++    pthread_mutex_unlock(&pool->lock);
++    if (slot < 0) {
++        drmtap_set_error(ctx, "nv12: all %d pooled surfaces are in use",
++                         pool->num_created);
++        return -EAGAIN;
++    }
++    VASurfaceID sid = pool->surfaces[slot];
++    va_drm_prime_surface_desc_t desc;
++    memset(&desc, 0, sizeof(desc));
++    int st = g_va_lib.vaExportSurfaceHandle(pool->dpy, sid,
++                                            VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
++                                            VA_EXPORT_SURFACE_READ_WRITE |
++                                            VA_EXPORT_SURFACE_SEPARATE_LAYERS,
++                                            &desc);
++    int fail_err = 0;
++    if (st != VA_STATUS_SUCCESS) {
++        drmtap_set_error(ctx, "nv12: vaExportSurfaceHandle failed: status %d", st);
++        fail_err = -EIO;
++        goto fail_no_fd;
++    }
++    int y_layer = -1, uv_layer = -1;
++    for (uint32_t i = 0; i < desc.num_layers && i < 2; i++) {
++        if (desc.layers[i].drm_format == DRM_FORMAT_R8) {
++            y_layer = (int)i;
++        } else if (desc.layers[i].drm_format == DRM_FORMAT_GR88) {
++            uv_layer = (int)i;
++        }
++    }
++    if (desc.fourcc != VA_FOURCC_NV12 || desc.width != width || desc.height != height ||
++        desc.num_objects != 1 || desc.objects[0].fd < 0 || desc.num_layers != 2 ||
++        y_layer < 0 || uv_layer < 0 ||
++        desc.layers[y_layer].num_planes != 1 || desc.layers[uv_layer].num_planes != 1 ||
++        desc.layers[y_layer].object_index[0] != 0 ||
++        desc.layers[uv_layer].object_index[0] != 0) {
++        drmtap_set_error(ctx, "nv12: unexpected VAAPI export layout (fourcc=0x%x "
++                         "%ux%u objects=%u layers=%u)", desc.fourcc, desc.width,
++                         desc.height, desc.num_objects, desc.num_layers);
++        fail_err = -EIO;
++        goto fail_close;
++    }
++    /* Bound the plane extents against the exported object size. */
++    uint32_t y_off = desc.layers[y_layer].offset[0];
++    uint32_t y_pitch = desc.layers[y_layer].pitch[0];
++    uint32_t uv_off = desc.layers[uv_layer].offset[0];
++    uint32_t uv_pitch = desc.layers[uv_layer].pitch[0];
++    uint32_t uv_h = (height + 1u) / 2u;
++    uint32_t uv_w_bytes = ((width + 1u) / 2u) * 2u;
++    uint64_t obj_size = desc.objects[0].size;
++    if (y_pitch < width || uv_pitch < uv_w_bytes ||
++        (uint64_t)y_off + (uint64_t)y_pitch * height > obj_size ||
++        (uint64_t)uv_off + (uint64_t)uv_pitch * uv_h > obj_size) {
++        drmtap_set_error(ctx, "nv12: VAAPI export planes exceed the buffer "
++                         "(size=%llu y=%u+%ux%u uv=%u+%ux%u)",
++                         (unsigned long long)obj_size, y_off, y_pitch, height,
++                         uv_off, uv_pitch, uv_h);
++        fail_err = -EIO;
++        goto fail_close;
++    }
++    int fd = desc.objects[0].fd;
++    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
++    drmtap_nv12_claim_t *claim = malloc(sizeof(*claim));
++    if (!claim) {
++        drmtap_set_error(ctx, "nv12: out of memory");
++        fail_err = -ENOMEM;
++        goto fail_close;
++    }
++    pool_ref(pool);
++    claim->pool = pool;
++    claim->slot = slot;
++    claim->surface_id = sid;
++    memset(out, 0, sizeof(*out));
++    out->dma_buf_fd = fd;
++    out->width = width;
++    out->height = height;
++    out->format = DRM_FORMAT_NV12;
++    out->modifier = desc.objects[0].drm_format_modifier;
++    out->num_planes = 2;
++    out->offsets[0] = y_off;
++    out->offsets[1] = uv_off;
++    out->pitches[0] = y_pitch;
++    out->pitches[1] = uv_pitch;
++    out->_priv = claim;
++    return 0;
++
++fail_close:
++    for (uint32_t i = 0; i < desc.num_objects && i < 4; i++) {
++        if (desc.objects[i].fd >= 0) {
++            close(desc.objects[i].fd);
++        }
++    }
++fail_no_fd:
++    pthread_mutex_lock(&pool->lock);
++    pool->in_use[slot] = 0;
++    pthread_mutex_unlock(&pool->lock);
++    out->dma_buf_fd = -1;
++    return fail_err;
++}
++
++int drmtap_va_nv12_acquire_frame(drmtap_ctx *ctx, uint32_t width, uint32_t height,
++                                 drmtap_nv12_frame *out) {
++    if (!ctx || !out || width == 0 || height == 0) {
++        return -EINVAL;
++    }
++    memset(out, 0, sizeof(*out));
++    out->dma_buf_fd = -1;
++    struct drmtap_va_nv12_pool *pool = ctx->nv12_pool;
++    if (!pool || pool->width != width || pool->height != height) {
++        struct drmtap_va_nv12_pool *fresh = pool_create(ctx, width, height);
++        if (!fresh) {
++            return -ENOTSUP;
++        }
++        ctx->nv12_pool = fresh;
++        pool_unref(pool);
++        pool = fresh;
++    }
++    return pool_acquire(ctx, pool, width, height, out);
++}
++
++void drmtap_va_nv12_pool_unref(struct drmtap_va_nv12_pool *pool) {
++    pool_unref(pool);
++}
++
++void drmtap_nv12_release(drmtap_nv12_frame *frame) {
++    if (!frame) {
++        return;
++    }
++    if (frame->dma_buf_fd >= 0) {
++        close(frame->dma_buf_fd);
++    }
++    drmtap_nv12_claim_t *claim = frame->_priv;
++    if (claim) {
++        struct drmtap_va_nv12_pool *pool = claim->pool;
++        int last = 0;
++        pthread_mutex_lock(&pool->lock);
++        if (claim->slot >= 0 && claim->slot < pool->num_created) {
++            pool->in_use[claim->slot] = 0;
++        }
++        if (--pool->refcount <= 0) {
++            last = 1;
++        }
++        pthread_mutex_unlock(&pool->lock);
++        free(claim);
++        if (last) {
++            pool_destroy(pool);
++        }
++    }
++    memset(frame, 0, sizeof(*frame));
++    frame->dma_buf_fd = -1;
++}

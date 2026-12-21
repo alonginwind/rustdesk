@@ -66,6 +66,11 @@ pub trait EncoderApi {
 
     fn yuvfmt(&self) -> EncodeYuvFormat;
 
+    /// Whether the encoder can take NV12 dma-buf frames directly (zero-copy capture).
+    fn supports_dmabuf(&self) -> bool {
+        false
+    }
+
     #[cfg(feature = "vram")]
     fn input_texture(&self) -> bool;
 
