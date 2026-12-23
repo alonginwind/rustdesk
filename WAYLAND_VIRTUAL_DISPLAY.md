@@ -1,9 +1,9 @@
 # Wayland 下虚拟 HDMI 高分辨率方案（EDID 固件 + VBT 补丁）
 
 本机：ThinkPad（KBL / gen9），Ubuntu 22.04，内核 `5.15.0-208-generic`（此前为 204），`i915`（`CONFIG_DRM_I915=m`，不在 initramfs 中，根文件系统挂载后加载），GNOME 42.9 / mutter 42.9（Wayland 会话），无物理 HDMI sink。
-目标：在 Wayland 下给空 HDMI 口提供超过内屏（eDP 1920x1080）的虚拟分辨率 `2560x1440@57.49 (297MHz)`、`3072x1920@32.47 (272MHz)`，使内核模式表原生包含它们（mutter/DisplayConfig 可见可选）。
+目标：在 Wayland 下给空 HDMI 口提供超过内屏（eDP 1920x1080）的虚拟分辨率 `2560x1440@57.95 (300MHz)`、`3072x1920@36.96 (299.5MHz)`、`1920x1080@99.16 (300MHz)`、`1366x768@209.79 (300MHz)`，使内核模式表原生包含它们（mutter/DisplayConfig 可见可选）。
 
-> 当前状态（2026-12-19）：已在 `5.15.0-208-generic` 上**验证通过**：内核命令行含 `i915.vbt_firmware=vbt_nodual.bin`，运行期注入 80 版 EDID（原 md5 `91415bb9e1b7b4dbcd261e1859218393`，DTD1 1920x1080 preferred）后 `HDMI-A-1/modes` 已出现 `3072x1920`、`2560x1440`，不再被 165MHz 剪掉。现按需求将 `3072x1920` 调到 DTD1 作为 preferred（新 md5 `0eab12c0fca33e04cbdafc85febbd4f8`），**待按 3.3 重新生成安装、3.4 重新注入验证，并执行 3.5 持久化到 GRUB**（否则重启后需重新运行期注入）。完整流程见第 3 节。
+> 当前状态（2026-12-23）：`5.15.0-208-generic` 上已验证 `i915.vbt_firmware=vbt_nodual.bin` 补丁 VBT 路线可行，运行期注入 EDID 后 `HDMI-A-1/modes` 不再被 165MHz 剪掉。当前 3.3 脚本产物为 4 条 DTD 版 EDID（md5 `6eacbcbfebd6c2b9609c624cdaed934a`），DTD1 为 preferred `3072x1920`。若需重启后生效，按 3.3 重新生成安装、3.4 重新注入验证，并执行 3.5 持久化到 GRUB（否则重启后需重新运行期注入）。完整流程见第 3 节。
 
 ## 1. 原理链路
 
@@ -27,7 +27,7 @@
 
 | 文件/项 | 内容 |
 |---|---|
-| `/lib/firmware/edid/hdmi-virtual.bin` | 256 字节 3 模式 EDID（由 3.3 脚本生成），md5 `0eab12c0fca33e04cbdafc85febbd4f8`。DTD1 3072x1920@32.47（preferred，272MHz）、DTD2 2560x1440@57.49（297MHz）、DTD3 1920x1080@60（148.5MHz），Monitor Name `DualVirtDisp`，物理尺寸 800×450mm（`base[21]=80`、`base[22]=45`，mutter 显示 `LIC 36"`），CEA HDMI VSDB 300MHz。若磁盘上现有文件 md5 不是该值（旧版生成物），按 3.3 重新生成并覆盖安装。 |
+| `/lib/firmware/edid/hdmi-virtual.bin` | 256 字节 4 DTD EDID（由 3.3 脚本生成），md5 `6eacbcbfebd6c2b9609c624cdaed934a`。DTD1 3072x1920@36.96（preferred，299.5MHz）、DTD2 2560x1440@57.95（300MHz）、DTD3 1920x1080@99.16（300MHz）、DTD4 1366x768@209.79（300MHz，手写 DTD；`cvt` 会将 1366 对齐为 1368 故不能走 `dtd_cvt`），DTD 内物理尺寸 384×240mm，base 像素尺寸 `base[21]=80`、`base[22]=45`（mutter 显示 `LIC 36"`），`b[108:126]` 已被 DTD4 占用故无 Monitor Name 描述符；Established Timings `21 02 00` 仍提供 1024x768@75/800x600@60/640x480@60；CEA HDMI VSDB 300MHz。若磁盘上现有文件 md5 不是该值（旧版生成物），按 3.3 重新生成并覆盖安装。 |
 | `/tmp/vbt.bin` | 当前系统 VBT dump（`cat /sys/kernel/debug/dri/0/i915_vbt`，6144 字节；头内 `vbt_size=4517`，BDB 版本 228，child_dev_size 39，8 个 child device，末尾为填充零）。 |
 | `/tmp/vbt-nodual.bin` | 打过补丁的 VBT，sha256 `301362de2127f2899173bedaf8d5533fababc0fe2bc46c426be2ae43419ca3d6`。仅 3 字节变化：`0x1a1: d6→d4`（port B device_type 低字节）；`0x1a: 53→55`（vbt checksum，前 4517 字节和仍为 0）。 |
 | `/etc/default/grub` | 当前 `GRUB_CMDLINE_LINUX_DEFAULT="quiet splash video=HDMI-A-1:e i915.vbt_firmware=vbt_nodual.bin"`（参数已写入，需 `update-grub` 写入 `grub.cfg` 后重启生效）。 |
@@ -161,7 +161,7 @@ sudo sha256sum /sys/kernel/debug/dri/0/i915_vbt       # 当前内核加载的 VB
 
 ### 3.3 生成 hdmi-virtual.bin（EDID 生成脚本）
 
-EDID 结构：256 字节 = 128 字节 base block + 128 字节 CEA-861 扩展。`edid[0x14]=0xA2`（数字输入 HDMI-a）；CEA 扩展在偏移 `0x84` 放 HDMI VSDB `67 03 0c 00 10 00 00 3c`（OUI 00-0C-03，Max_TMDS=0x3c×5=300MHz）；base 三个 DTD 槽（偏移 54/72/90）依次为 3072x1920@32.47（272MHz，preferred）、2560x1440@57.49（297MHz）、1920x1080@60（148.5MHz）；物理尺寸在 `edid[0x15]/edid[0x16]`（固定 80cm×45cm，对应 36"）。
+EDID 结构：256 字节 = 128 字节 base block + 128 字节 CEA-861 扩展。`edid[0x14]=0xA2`（数字输入 HDMI-a）；CEA 扩展在偏移 `0x84` 放 HDMI VSDB `67 03 0c 00 10 00 00 3c`（OUI 00-0C-03，Max_TMDS=0x3c×5=300MHz）；base 四个描述符槽（偏移 54/72/90/108）依次为 DTD1 3072x1920@36.96（299.5MHz，preferred）、DTD2 2560x1440@57.95（300MHz）、DTD3 1920x1080@99.16（300MHz）、DTD4 1366x768@209.79（300MHz；`cvt` 会把 1366 宽度对齐成 1368，因此该模式改用手写 `dtd(30000, 1366, 426, 64, 286, 768, 30, 3, 3, 384, 240, False, True)`）。物理尺寸在 `edid[0x15]/edid[0x16]`（80cm×45cm）及 DTD 内 384×240mm。`b[108:126]` 原为 Monitor Name `DualVirtDisp`，现被 DTD4 覆盖，因此没有显示器名称描述符。Established Timings `b[35:38]=21 02 00` 保留 1024x768@75、800x600@60、640x480@60。
 
 默认分辨率由 **preferred timing** 决定：`b[24]=0x0A` 置了 preferred 位（bit1），preferred 即第一个 DTD（槽位 54）。因此把 `3072x1920` 放 DTD1（原本是 `1920x1080`）即可让内核/mutter 在新配置下默认选它；注意若 GNOME 已有保存的 `~/.config/monitors.xml` 条目（按 connector+vendor+product+serial 匹配），会优先用保存的模式，不跟随 preferred。
 
@@ -170,12 +170,14 @@ EDID 结构：256 字节 = 128 字节 base block + 128 字节 CEA-861 扩展。`
 ```python
 #!/usr/bin/env python3
 # 生成 256 字节虚拟 HDMI EDID：
-#   DTD1 3072x1920@32.47 preferred (272MHz)
-#   DTD2 2560x1440@57.49 (297MHz)
-#   DTD3 1920x1080@60 (148.5MHz)
+#   DTD1 3072x1920@36.96 preferred (299.5MHz)
+#   DTD2 2560x1440@57.95 (300MHz)
+#   DTD3 1920x1080@99.16 (300MHz)
+#   DTD4 1366x768@209.79 (300MHz; explicit timing, cvt aligns 1366 to 1368)
 # CEA-861 扩展含 HDMI VSDB (Max_TMDS=300MHz)
 import hashlib
 import struct
+import subprocess
 import sys
 
 
@@ -199,6 +201,24 @@ def dtd(pclk_10khz, ha, hb, hfp, hsw, va, vb, vfp, vsw, hmm, vmm, hpos, vpos):
     b[14] = (((hmm >> 8) & 0xf) << 4) | ((vmm >> 8) & 0xf)
     b[17] = 0x18 | (0x04 if vpos else 0) | (0x02 if hpos else 0)
     return bytes(b)
+
+
+def dtd_cvt(ha, va, refresh, hmm, vmm):
+    """Compute timing with system cvt (VESA CVT) and pack it with dtd()."""
+    out = subprocess.run(
+        ['cvt', str(ha), str(va), str(refresh)],
+        check=True, capture_output=True, text=True).stdout
+    line = next(l for l in out.splitlines() if l.startswith('Modeline '))
+    tok = line.split()
+    # Modeline "name" pclk hdisp hsync_start hsync_end htotal
+    #          vdisp vsync_start vsync_end vtotal [+-]hsync [+-]vsync
+    pclk_10khz = round(float(tok[2]) * 100)
+    hdisp, hss, hse, htotal, vdisp, vss, vse, vtotal = map(int, tok[3:11])
+    hpos = tok[11] == '+hsync'
+    vpos = tok[12] == '+vsync'
+    return dtd(pclk_10khz, hdisp, htotal - hdisp, hss - hdisp, hse - hss,
+               vdisp, vtotal - vdisp, vss - vdisp, vse - vss,
+               hmm, vmm, hpos, vpos)
 
 
 def name_desc(s):
@@ -226,10 +246,11 @@ def make_base():
     b[25:35] = bytes.fromhex('ee91a3544c99260f5054')
     b[35:38] = bytes.fromhex('210200')
     b[38:54] = b'\x01\x01' * 8            # 8 个未用 standard timing
-    b[54:72] = dtd(27200, 3072, 1184, 216, 456, 1920, 48, 3, 5, 600, 375, False, True)
-    b[72:90] = dtd(29700, 2560, 928, 192, 272, 1440, 41, 3, 5, 600, 340, False, True)
-    b[90:108] = dtd(14850, 1920, 280, 88, 44, 1080, 45, 4, 5, 800, 450, True, True)
-    b[108:126] = name_desc('DualVirtDisp')
+    b[54:72] = dtd_cvt(3072, 1920, 36.99, 384, 240)
+    b[72:90] = dtd_cvt(2560, 1440, 58.01, 384, 240)
+    b[90:108] = dtd_cvt(1920, 1080, 99.28, 384, 240)
+    # 1366x768@~209.79: 300MHz, htotal 1792 (hfp 64, hsw 286), vtotal 798 (vfp 3, vsw 3)
+    b[108:126] = dtd(30000, 1366, 426, 64, 286, 768, 30, 3, 3, 384, 240, False, True)
     b[126] = 1                             # 1 个扩展块
     b[127] = (-sum(b[:127])) & 0xff
     return bytes(b)
@@ -265,9 +286,9 @@ if __name__ == '__main__':
 
 ```bash
 python3 /tmp/gen_virtual_edid.py /tmp/hdmi-virtual.bin
-# 预期输出：/tmp/hdmi-virtual.bin 256 md5 0eab12c0fca33e04cbdafc85febbd4f8
+# 预期输出：/tmp/hdmi-virtual.bin 256 md5 6eacbcbfebd6c2b9609c624cdaed934a
 install -D -m 0644 /tmp/hdmi-virtual.bin /lib/firmware/edid/hdmi-virtual.bin
-md5sum /lib/firmware/edid/hdmi-virtual.bin      # 0eab12c0fca33e04cbdafc85febbd4f8
+md5sum /lib/firmware/edid/hdmi-virtual.bin      # 6eacbcbfebd6c2b9609c624cdaed934a
 ```
 
 ### 3.4 运行期注入 EDID 并验证模式表
@@ -282,7 +303,7 @@ echo off > /sys/class/drm/card0-HDMI-A-1/status; echo on > /sys/class/drm/card0-
 cat /sys/class/drm/card0-HDMI-A-1/modes
 ```
 
-预期 `modes` 出现 `2560x1440`、`3072x1920`（另含 1920x1080×2、1024x768、800x600、640x480×2）。若仍被剪掉，打开 DRM debug 重探后看日志：
+预期 `modes` 出现 `2560x1440`、`3072x1920`、`1920x1080`、`1366x768`（另含 Established Timings 带来的 1024x768、800x600、640x480 等模式）。若仍被剪掉，打开 DRM debug 重探后看日志：
 
 ```bash
 echo 0x1e > /sys/module/drm/parameters/debug
@@ -293,7 +314,7 @@ journalctl -k --since "-2min" | grep -iE "dual mode|CLOCK_HIGH|max TMDS"
 
 - 不再出现 `Assuming DP dual mode adaptor presence based on VBT` 且无 `CLOCK_HIGH` → 成功。
 - 仍出现 `Assuming ... VBT` → 回查 3.2 各项（`i915_vbt` sha256 是否匹配、`/sys/module/i915/parameters/vbt_firmware` 是否已设）。
-- mutter 侧验证：`gdbus call --session --dest org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig.GetCurrentState` 中 `HDMI-1` 模式表应出现 `2560x1440@~57.49`、`3072x1920@~32.47`。
+- mutter 侧验证：`gdbus call --session --dest org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig.GetCurrentState` 中 `HDMI-1` 模式表应出现 `2560x1440@~57.95`、`3072x1920@~36.96`、`1920x1080@~99.16`、`1366x768@~209.79`。
 
 ### 3.5 验证通过后的持久化
 
