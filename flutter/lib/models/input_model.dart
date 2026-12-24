@@ -875,6 +875,19 @@ class InputModel {
         return KeyEventResult.handled;
       }
     }
+    if (isWeb &&
+        (isWebOnWindows || isWebOnLinux) &&
+        !stateGlobal.fullscreen.isTrue) {
+      // Windowed browsers cannot lock the Windows key to the page, so the local OS
+      // handles it. Drop it before modifier tracking and forwarding; otherwise a lost
+      // keyup leaves command cached and every click presses Win on the peer.
+      final isWinKey = e.physicalKey == PhysicalKeyboardKey.metaLeft ||
+          e.physicalKey == PhysicalKeyboardKey.metaRight;
+      if (isWinKey ||
+          (e is! KeyUpEvent && HardwareKeyboard.instance.isMetaPressed)) {
+        return KeyEventResult.handled;
+      }
+    }
 
     if (_relativeMouse.handleKeyEvent(
       e,
