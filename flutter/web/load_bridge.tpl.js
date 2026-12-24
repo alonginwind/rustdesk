@@ -4420,8 +4420,39 @@ function webSetFullscreen(on) {
   }
 }
 
+let webKeyboardLocked = false;
+
+// Browser counterpart of the native low-level keyboard hook. The OS consumes the Windows key
+// and opens the local Start menu before the page sees it; locking it keeps those keys in the
+// session so they reach the peer's Start menu. Limited to JS-initiated fullscreen.
+function webSetKeyboardLock(on) {
+  const keyboard = navigator.keyboard;
+  if (!keyboard || typeof keyboard.lock !== 'function' ||
+      typeof keyboard.unlock !== 'function') return;
+  if (on === webKeyboardLocked) return;
+  if (!on) {
+    webKeyboardLocked = false;
+    keyboard.unlock();
+    return;
+  }
+  webKeyboardLocked = true;
+  try {
+    const ret = keyboard.lock(['MetaLeft', 'MetaRight']);
+    if (ret && typeof ret.catch === 'function') {
+      ret.catch(e => {
+        webKeyboardLocked = false;
+        console.warn('[WebBridge] keyboard lock rejected:', e);
+      });
+    }
+  } catch(e) {
+    webKeyboardLocked = false;
+    console.warn('[WebBridge] keyboard lock failed:', e);
+  }
+}
+
 function notifyWebFullscreen() {
   const on = !!webFullscreenElement();
+  webSetKeyboardLock(on);
   setTimeout(() => {
     if (typeof window.onFullscreenChanged === 'function') window.onFullscreenChanged(on);
   }, 0);
@@ -4446,7 +4477,15 @@ window.getByName = function(name, arg) {
       case 'platform': return 'web';
       case 'app-name': return APP_NAME;
       case 'build_date': return BUILD_DATE;
-      case 'local_os': return detectOs();
+      case 'local_os': {
+        // Dart compares this against kPeerPlatform* ("Windows", "Linux", "Mac OS").
+        const os = detectOs();
+        if (os === 'windows') return 'Windows';
+        if (os === 'macos') return 'Mac OS';
+        if (os === 'android') return 'Android';
+        if (os === 'ios') return 'iOS';
+        return 'Linux';
+      }
       case 'fullscreen': return webFullscreenElement() ? 'Y' : 'N';
       case 'my_id': return localStorage.getItem('id') || '';
       case 'my_name': return getWebDisplayName();
