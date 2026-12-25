@@ -1889,6 +1889,7 @@ function closeSession() {
   resetWebClipboard();
   releaseWebModifiers();
   delete sessionState.peerPlatform;
+  delete sessionState.peerEncoding;
   sessionState.closed = true;
   // Restore the page title the session started with.
   if (_originalTitle) {
@@ -3606,14 +3607,16 @@ function sendLoginRequest(hashPwd) {
     pbString(13, 'webclient')
   );
   let connInner;
+  // LoginRequest.option=6 -> OptionMessage.supported_decoding=10. Without it the peer falls
+  // back to NewOnlyVP9 (src/server/connection.rs update_codec_on_login).
   if (sessionState.isFileTransfer) {
     connInner = pbConcat(inner, pbBytes(7, new Uint8Array(0)));
   } else if (sessionState.isViewCamera) {
-    connInner = pbConcat(inner, pbBytes(15, new Uint8Array(0)));
+    connInner = pbConcat(inner, pbBytes(15, new Uint8Array(0)), webLoginOption());
   } else if (sessionState.isTerminal) {
     connInner = pbConcat(inner, pbBytes(16, new Uint8Array(0)));
   } else {
-    connInner = inner;
+    connInner = pbConcat(inner, webLoginOption());
   }
   relaySend(wrapMsg(MSG_MSG.LOGIN_REQUEST, connInner));
 }
@@ -3645,6 +3648,8 @@ function handleLoginResponse(lrBytes) {
     console.log('[WebBridge] Login successful');
     sessionState.loggedIn = true;
     handlePeerInfo(lr[2]);
+    // The capability probe may have resolved after LoginRequest was built.
+    webSendSupportedDecoding();
   }
 }
 
@@ -3723,6 +3728,9 @@ function handlePeerInfo(piBytes) {
   if (pi[10] instanceof Uint8Array) {
     const e = parseRendezvousFields(pi[10]);
     encoding = { h264: !!e[1], h265: !!e[2], vp8: !!e[3], av1: !!e[4] };
+    // A later display-only PeerInfo (display_service::displays_to_msg) carries no encoding;
+    // overwriting here would hide the codec menu.
+    sessionState.peerEncoding = encoding;
   }
   const evt = {
     name: 'peer_info',
@@ -3809,7 +3817,7 @@ const CODEC_STRINGS = {
 let _alternativeCodecs = { vp8: false, av1: false, h264: false, h265: false };
 
 // isConfigSupported is async and getByName is not, so probe once at load and cache it. A
-// session started before this resolves simply gets VP9, which is what it got before.
+// session started before this resolves is declared VP9-only and updated once the probe ends.
 (async () => {
   if (!('VideoDecoder' in globalThis)) return;
   for (const k of Object.keys(_alternativeCodecs)) {
@@ -3819,7 +3827,46 @@ let _alternativeCodecs = { vp8: false, av1: false, h264: false, h265: false };
     } catch(e) {}
   }
   dbg('[WebBridge] alternative codecs:', JSON.stringify(_alternativeCodecs));
+  if (Object.values(_alternativeCodecs).some(Boolean)) webSendSupportedDecoding();
 })();
+
+// PreferCodec enum values from libs/base/protos/message.proto.
+const CODEC_PREFER = { auto: 0, vp9: 1, h264: 2, h265: 3, vp8: 4, av1: 5 };
+
+function webCodecPreference() {
+  const peerId = sessionState.peerId || '';
+  const stored = peerId ? getRecentPeerField(peerId, 'session_codec-preference') : '';
+  return stored || defaultUserOption('codec-preference');
+}
+
+// SupportedDecoding wire fields: ability_vp9=1, ability_h264=2, ability_h265=3, prefer=4,
+// ability_vp8=5, ability_av1=6.
+function webSupportedDecoding() {
+  const fields = [pbUint32(1, 1)];
+  if (_alternativeCodecs.h264) fields.push(pbUint32(2, 1));
+  if (_alternativeCodecs.h265) fields.push(pbUint32(3, 1));
+  const prefer = CODEC_PREFER[webCodecPreference()] || 0;
+  if (prefer) fields.push(pbUint32(4, prefer));
+  if (_alternativeCodecs.vp8) fields.push(pbUint32(5, 1));
+  if (_alternativeCodecs.av1) fields.push(pbUint32(6, 1));
+  return pbConcat(...fields);
+}
+
+function webLoginOption() {
+  return pbBytes(6, pbBytes(10, webSupportedDecoding()));
+}
+
+function webSendSupportedDecoding() {
+  // The peer rejects supported_decoding as out-of-scope for these connection types.
+  if (sessionState.closed || !sessionState.loggedIn ||
+      sessionState.isFileTransfer || sessionState.isTerminal) return;
+  try {
+    // Misc.option=7 -> OptionMessage.supported_decoding=10
+    relaySend(wrapMsg(MSG_MSG.MISC, pbBytes(7, pbBytes(10, webSupportedDecoding()))));
+  } catch(e) {
+    console.warn('[WebBridge] send supported_decoding failed:', e);
+  }
+}
 
 // Independent decoder state: delta frames from different displays must never share references.
 const webVideoDecoders = new Map();
@@ -4494,7 +4541,14 @@ window.getByName = function(name, arg) {
       case 'account_auth_result': return accountAuthResult();
       case 'is_using_public_server':
         return localStorage.getItem('api-server') ? 'false' : 'true';
-      case 'alternative_codecs': return JSON.stringify(_alternativeCodecs);
+      case 'alternative_codecs': {
+        // Mirror ui_session_interface.rs alternative_codecs(): offer a codec only when this
+        // browser can decode it and the peer reported it can encode it.
+        const enc = sessionState.peerEncoding || {};
+        const codecs = {};
+        for (const k of Object.keys(_alternativeCodecs)) codecs[k] = _alternativeCodecs[k] && !!enc[k];
+        return JSON.stringify(codecs);
+      }
       case 'get_conn_status': return '{"status_num":0}';
       case 'fav': return localStorage.getItem('fav') || '[]';
       case 'options': {
@@ -4727,8 +4781,8 @@ window.setByName = function(name, value) {
         return '';
       }
       case 'change_prefer_codec': {
-        // No immediate feedback is expected here, so a dialog would only be noise.
-        console.warn('[WebBridge] change_prefer_codec is not supported on web');
+        // Native session_change_prefer_codec sends update_supported_decodings() the same way.
+        webSendSupportedDecoding();
         return '';
       }
       case 'send_mouse': {
